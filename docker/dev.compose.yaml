@@ -1,0 +1,12 @@
+# Isolated Go toolchain. Caches live in a named volume, not on the host's /.
+services:
+  dev:
+    build: {context: .., dockerfile: docker/Dockerfile, target: dev}
+    image: portal-dev
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /src
+    volumes:
+      - ..:/src
+      - cache:/cache
+volumes:
+  cache: {name: portal-cache}
