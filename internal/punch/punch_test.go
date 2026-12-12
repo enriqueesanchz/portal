@@ -1,0 +1,86 @@
+package punch
+
+import (
+	"context"
+	"log/slog"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/enriqueesanchz/portal/internal/ticket"
+)
+
+func TestClassify(t *testing.T) {
+	ap := netip.MustParseAddrPort
+	local := []netip.Addr{netip.MustParseAddr("10.0.0.2")}
+	cases := []struct {
+		mapped []netip.AddrPort
+		kind   Kind
+		delta  int16
+	}{
+		{[]netip.AddrPort{ap("10.0.0.2:4000"), ap("10.0.0.2:4000")}, Open, 0},
+		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:4000")}, Cone, 0},
+		{[]netip.AddrPort{ap("1.2.3.4:4000")}, Unknown, 0},
+		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:4001")}, Symmetric, 1},
+		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:3998")}, Symmetric, -2},
+		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:51234")}, SymmetricRandom, 0},
+	}
+	for _, c := range cases {
+		if n := classify(c.mapped, 4000, local); n.Kind != c.kind || n.Delta != c.delta {
+			t.Errorf("classify(%v) = %v/%d, want %v/%d", c.mapped, n.Kind, n.Delta, c.kind, c.delta)
+		}
+	}
+	if Feasible(Symmetric, SymmetricRandom) == nil || Feasible(Symmetric, Cone) != nil {
+		t.Error("Feasible")
+	}
+	p := predict(NAT{Mapped: ap("1.2.3.4:65530"), Delta: 1}, 100)
+	if len(p) != 5 || p[0].Port() != 65531 {
+		t.Errorf("predict near the top of the range: %v", p)
+	}
+}
+
+// TestProbeAuthentication checks that peers validate each other while a
+// prober with another ticket gets no answer at all.
+func TestProbeAuthentication(t *testing.T) {
+	keys, other := ticket.New().Keys(), ticket.New().Keys()
+	newProber := func(k ticket.Keys, r ticket.Role) (*Prober, netip.AddrPort) {
+		s, err := Listen(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return NewProber(s, k, r, slog.New(slog.DiscardHandler)), netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), s.Port())
+	}
+	host, hostAddr := newProber(keys, ticket.Host)
+	join, joinAddr := newProber(keys, ticket.Join)
+	stranger, _ := newProber(other, ticket.Join)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	stranger.AddPeer(Peer{Addrs: []netip.AddrPort{hostAddr}})
+	go stranger.Run(ctx)
+	join.AddPeer(Peer{Addrs: []netip.AddrPort{hostAddr}})
+	go join.Run(ctx)
+	go host.Run(ctx) // knows nothing: learns the joiner from its pings
+
+	if ev := <-join.Events(); ev.Addr != hostAddr || ev.Burned {
+		t.Fatalf("joiner event %+v", ev)
+	}
+	if !host.WaitValidated(ctx, joinAddr) {
+		t.Fatal("host did not validate the joiner's address")
+	}
+	host.Burn()
+	select {
+	case ev := <-join.Events():
+		if !ev.Burned {
+			t.Fatalf("expected burned, got %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal("no burned reply")
+	}
+	select {
+	case ev := <-stranger.Events():
+		t.Fatalf("stranger got an answer: %+v", ev)
+	case <-time.After(300 * time.Millisecond):
+	}
+}

@@ -1,0 +1,146 @@
+// Package punch finds a direct UDP path between two peers: it learns the
+// local NAT's behaviour with STUN, then probes every candidate address of
+// the peer at once until one works in both directions.
+//
+// STUN, probes and QUIC all share one UDP socket, because a NAT mapping
+// belongs to a socket: the address STUN learns and the hole the probes open
+// are only useful if QUIC later sends from that same socket.
+package punch
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/enriqueesanchz/portal/internal/stun"
+)
+
+// socketBuffer is the kernel buffer size requested for the socket; QUIC
+// throughput suffers with the small Linux defaults.
+const socketBuffer = 8 << 20
+
+// Socket is a UDP socket shared by STUN, probes and QUIC. quic-go owns the
+// reads; packets that are not QUIC are handed back to us and demultiplexed
+// here.
+type Socket struct {
+	Transport *quic.Transport
+	conn      *net.UDPConn
+
+	mu       sync.Mutex
+	stunWait map[stun.TxID]chan netip.AddrPort
+	probe    atomic.Pointer[func([]byte, netip.AddrPort)]
+
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// Listen opens the shared socket on port (0 picks one).
+func Listen(port int) (*Socket, error) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadBuffer(socketBuffer)
+	conn.SetWriteBuffer(socketBuffer)
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Socket{
+		Transport: &quic.Transport{Conn: conn},
+		conn:      conn,
+		stunWait:  map[stun.TxID]chan netip.AddrPort{},
+		cancel:    cancel,
+		done:      make(chan struct{}),
+	}
+	go s.demux(ctx)
+	return s, nil
+}
+
+// Port returns the local UDP port.
+func (s *Socket) Port() uint16 { return uint16(s.conn.LocalAddr().(*net.UDPAddr).Port) }
+
+// Close closes the transport and every QUIC connection on it.
+func (s *Socket) Close() error {
+	s.cancel()
+	err := s.Transport.Close()
+	<-s.done
+	return err
+}
+
+// WriteTo sends a raw (non-QUIC) datagram.
+func (s *Socket) WriteTo(b []byte, to netip.AddrPort) error {
+	_, err := s.Transport.WriteTo(b, net.UDPAddrFromAddrPort(to))
+	return err
+}
+
+func (s *Socket) setProbeHandler(h func([]byte, netip.AddrPort)) { s.probe.Store(&h) }
+
+func (s *Socket) demux(ctx context.Context) {
+	defer close(s.done)
+	buf := make([]byte, 1500)
+	for {
+		n, from, err := s.Transport.ReadNonQUICPacket(ctx, buf)
+		if err != nil {
+			return
+		}
+		ua, ok := from.(*net.UDPAddr)
+		if !ok {
+			continue
+		}
+		ap := ua.AddrPort()
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		b := buf[:n]
+		if stun.IsMessage(b) {
+			if id, mapped, err := stun.ParseResponse(b); err == nil {
+				s.mu.Lock()
+				if ch := s.stunWait[id]; ch != nil {
+					select {
+					case ch <- mapped:
+					default:
+					}
+				}
+				s.mu.Unlock()
+			}
+		} else if h := s.probe.Load(); h != nil {
+			(*h)(b, ap)
+		}
+	}
+}
+
+var errSTUNTimeout = errors.New("stun: no response")
+
+// stunQuery asks one server for our mapped address, retransmitting as RFC
+// 8489 suggests (doubling intervals) until ctx expires.
+func (s *Socket) stunQuery(ctx context.Context, server netip.AddrPort) (netip.AddrPort, error) {
+	id, req := stun.Request()
+	ch := make(chan netip.AddrPort, 1)
+	s.mu.Lock()
+	s.stunWait[id] = ch
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.stunWait, id)
+		s.mu.Unlock()
+	}()
+	wait := 100 * time.Millisecond
+	for {
+		if err := s.WriteTo(req, server); err != nil {
+			return netip.AddrPort{}, err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case m := <-ch:
+			t.Stop()
+			return m, nil
+		case <-ctx.Done():
+			t.Stop()
+			return netip.AddrPort{}, errSTUNTimeout
+		case <-t.C:
+			wait *= 2
+		}
+	}
+}
