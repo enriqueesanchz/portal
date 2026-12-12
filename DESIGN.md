@@ -1,0 +1,238 @@
+# Design
+
+This document explains *why* portal is built the way it is. The README covers
+*what* it does.
+
+## Layout
+
+```
+main.go                 entry point (so `go install …/portal@latest` works)
+cmd/portal-infra        STUN servers + DHT node for isolated networks (e2e)
+internal/ticket         256-bit secret, checksum, HKDF key derivation
+internal/bencode        the bencode subset the DHT needs
+internal/dht            KRPC, iterative lookups, BEP 44 client, storing node
+internal/stun           STUN Binding codec and server
+internal/punch          shared socket, NAT discovery, authenticated probing
+internal/rendezvous     encrypted candidate records in DHT slots
+internal/connect        Host/Join: STUN → DHT → punching → QUIC → auth
+internal/tunnel         data plane: pipe, TCP and UDP forwarding
+internal/cli            flags, FIFO mode, terminal prompt, exit codes
+test/e2e                docker compose topology with NAT routers
+```
+
+Dependencies flow downwards: `cli → connect, tunnel → punch, rendezvous →
+dht, stun, ticket`. The only third-party module is `quic-go`; cryptography,
+HKDF, Ed25519 and the hybrid key exchange come from the standard library.
+
+## One socket for everything
+
+A NAT mapping belongs to a *socket*. The public address STUN discovers and
+the holes the probes open are only useful if QUIC later sends from that very
+socket. So STUN, probes and QUIC share one `net.UDPConn`, owned by a
+`quic.Transport`. quic-go hands back every packet whose first two bits are
+zero (`ReadNonQUICPacket`); `punch.Socket` demultiplexes those into STUN
+responses (magic cookie) and probes (first byte `0x2A`).
+
+The DHT uses a *separate* socket: its traffic has nothing to do with the
+path, and keeping it apart means DHT replies never compete with probes.
+
+## Tickets and keys
+
+A ticket is 32 random bytes plus a 3-byte checksum, encoded as 56 lowercase
+base32 characters (no padding, double-click selects it whole). The checksum
+turns a typo into an instant error instead of a 45-second "not found".
+
+Everything else is derived with HKDF-SHA256 and a distinct label, so no key
+is used for two purposes:
+
+| label                     | use                                          |
+|---------------------------|----------------------------------------------|
+| `dht-slot/host`, `/join`  | Ed25519 seeds: who may write each DHT slot    |
+| `record`                  | AES-256-GCM key for the records in the slots |
+| `probe`                   | HMAC key for hole-punching probes            |
+| `auth`                    | HMAC key for the post-handshake proof        |
+
+Every message is also bound to a *role* (host or join), so one side's
+messages can never be reflected back at it.
+
+## Rendezvous through the Mainline DHT
+
+Each role owns one BEP 44 mutable slot. The record (NAT kind, port delta,
+public mapping, LAN addresses, ticket creation time, "burned" flag) is
+AES-GCM encrypted with the role name as associated data, so the DHT stores
+only ciphertext and a record can't be replayed into the other slot. The
+sequence number is a microsecond timestamp, so later records (the burned
+marker) always win.
+
+Why a home-grown DHT client instead of a library: portal only needs
+`get`/`put` of mutable items, read-only (BEP 43). The client is ~300 lines,
+has no dependencies, and does two things generic libraries don't:
+
+* **Cheap polling.** The host polls the joiner's slot every second. After one
+  full lookup (~100 packets, ~6 s on the real DHT) the client remembers the
+  k closest nodes and their write tokens, and later `Get`s ask only those
+  (k packets, ~0.3 s). Every fifth poll does a full walk in case the set
+  moved. The burned marker reuses the cached tokens too.
+* **Bounded lookups.** Many public nodes never answer. Lookups run 8 queries
+  in parallel with a 1 s timeout and a total budget of 8 s, after which the
+  closest nodes found so far are used.
+
+`dht.Node` is a minimal storing node. It exists for the e2e tests and for
+private deployments (`--dht`), not to join the public DHT.
+
+Lookups refuse loopback contacts unless the lookup itself runs on loopback:
+otherwise a malicious node could make us send packets to our own local
+services.
+
+## NAT discovery
+
+`Socket.Discover` queries the STUN servers **sequentially** (order matters)
+and classifies the *mapping* behaviour:
+
+* mapped address equals a local address → `Open`
+* the same mapping for every server → `Cone` (endpoint-independent)
+* different ports, and the last step is within ±64 → `Symmetric`
+  (sequential allocation, predictable)
+* different ports otherwise → `SymmetricRandom`
+
+*Filtering* behaviour is not measured. That needs RFC 5780 servers, which
+are rare, and probing handles every filtering type anyway.
+
+## Hole punching
+
+Both sides probe every candidate of the other at once:
+
+* the peer's LAN addresses and public mapping;
+* **peer-reflexive** candidates: any address an authenticated ping arrives
+  from is added and pinged back. That is how a cone side learns the port a
+  symmetric NAT really chose;
+* for a sequential symmetric peer, a **spray** of the 512 ports after its
+  last observed mapping, swept once a second at ≤2000 packets/s. Other flows
+  from the peer's network consume ports too, so the whole window is covered,
+  not just multiples of the measured delta.
+
+### Probe authentication
+
+A probe is 36 bytes: magic, version, type, role, a 16-byte txid, and a
+truncated HMAC over the header with the probe key. Strangers without the
+ticket get no reply at all.
+
+The txid is `nonce ‖ HMAC(local secret, nonce ‖ destination)[:8]`. A pong
+echoes it, so a pong validates only the exact address the ping went to,
+with no per-ping state. A pong captured and replayed from another address is
+ignored. A path is **validated** once our ping got a pong back from the same
+address: it works both ways.
+
+### Feasibility
+
+When both sides are symmetric, no candidate can work without a relay.
+`punch.Feasible` rejects that immediately, on both sides (the joiner
+publishes its record first so the host learns why).
+
+A random symmetric NAT facing a port-restricted cone is *not* rejected up
+front, because we can't measure filtering. It fails after `--punch-timeout`:
+the cone side would have to guess one port in 64k.
+
+## One attempt per ticket
+
+The host is the QUIC server. `quic.Config.GetConfigForClient` admits a
+connection attempt only if its source address passed probe validation
+(waiting up to 1 s for that pong to arrive), and only the first such
+attempt. That attempt **burns** the ticket, whether or not it then
+authenticates. The host then:
+
+* answers further pings with `burned` (authenticated, echoing the txid),
+* republishes its record with the burned flag,
+
+so a legitimate joiner arriving late reports "ticket already used" instead
+of timing out. Strangers can't burn a ticket, because they can't get
+validated.
+
+## QUIC and authentication
+
+* TLS 1.3 offering only `SecP384r1MLKEM1024` (Go 1.26). Certificates are
+  throwaway Ed25519 and never verified.
+* Each side sends `HMAC(auth key, "PRTL" ‖ role ‖ flags ‖ exporter)`, where
+  `exporter` is TLS keying material unique to this session (RFC 5705). A man
+  in the middle holds two sessions with different exporters, so it can
+  neither forward the MAC nor compute one without the ticket. `flags`
+  carries the `--confirm` request, so it can't be stripped.
+* `--confirm` derives 8 digits from the exporter. If *either* side asked,
+  *both* must confirm (a leaked ticket lets an attacker impersonate either
+  side). A side with no terminal sends "no terminal" and both abort.
+
+Tuning: 32 MiB stream and 64 MiB connection windows (enough for ~2.5 Gbit/s
+at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
+30 s NAT UDP timeouts), 30 s idle timeout, datagrams enabled.
+
+## Data plane
+
+* **Control stream** (opened by the joiner, used for auth first): framed
+  messages `type(1) len(2) payload`.
+* **Pipe**: one bidirectional stream, opened by the joiner. Copies use
+  256 KiB pooled buffers; `ReadFrom`/`WriteTo` are hidden so `io.Copy`
+  doesn't fall back to its 32 KiB path.
+* **Shutting down cleanly** is subtle: `CONNECTION_CLOSE` discards
+  unacknowledged data. So a side closes the connection only when (1) it
+  finished sending (FIN), (2) it read the peer's FIN, and (3) the peer sent
+  `done` on the control stream, meaning it read all of our data. A close
+  with code 0 from the peer is therefore always a success.
+* **`| head`**: if stdout breaks, that side closes with "output closed" and
+  exits 0, and the producer side fails, as in a local pipeline.
+* **TCP forwards**: one stream per connection, header `type ‖ len ‖
+  target`. Half-closes map to FIN, errors map to stream resets and TCP RST.
+  The peer checks the target against its `-x` list.
+* **UDP forwards**: QUIC datagrams carrying `uvarint(flow id) ‖ payload`.
+  The flow's target is announced once on the control stream; datagrams that
+  overtake the announcement are queued (up to 16). Flow ids are odd for the
+  host and even for the joiner, so neither side needs to coordinate. Flows
+  expire after 2 minutes idle. Oversized datagrams are dropped with a warning
+  (first 5), since quic-go grows the limit from ~1.1 KB to ~1.4 KB with
+  DPLPMTUD.
+
+## CLI details
+
+* The `flag` package stops at the first positional argument, so parsing
+  resumes after the ticket (`portal TICKET -L 2222:22`).
+* `--fifo[=PATH]` is a bool flag that may take a value.
+* The FIFO is opened `O_RDWR`, so it never sees EOF between writers, and
+  `O_NONBLOCK`, so Go's poller manages it and deadlines work. Before the
+  peer connects, the kernel's pipe buffer (64 KiB) holds what writers send,
+  then blocks them.
+* **Ctrl+C flushes**: the input reader switches to "drain" mode: it keeps
+  reading while data is buffered and reports EOF after 50 ms of silence. A
+  pipe on stdin is switched to non-blocking for the same reason. A second
+  Ctrl+C kills the process.
+* Exit codes: 0 ok, 1 error, 2 usage, 3 ticket (invalid, expired, unknown,
+  used), 4 no direct path or UDP blocked, 5 authentication or confirmation,
+  130 interrupted.
+
+## Testing
+
+* **Unit tests** cover the parts that are easy to get subtly wrong: bencode
+  edge cases, STUN XOR addressing, record encryption and slot binding, NAT
+  classification and port prediction, probe authentication (a stranger gets
+  no answer), and DHT put/get across nodes including stale sequence numbers
+  and forged items.
+* **Integration tests** (`internal/tunnel`) run both sides in-process over
+  loopback with real STUN, real QUIC and an in-memory store: data integrity
+  both ways, confirmation (accept, reject, no terminal), TCP and UDP
+  forwarding, and refusal of unexposed targets.
+* **`BenchmarkThroughput`** measures the pipe without network limits.
+* **E2E** (`make e2e`) runs real binaries in Docker. Each NAT router is an
+  nftables ruleset (`test/e2e/nat.sh`):
+
+  | kind              | mapping                         | filtering                |
+  |-------------------|---------------------------------|--------------------------|
+  | full-cone         | SNAT (Linux preserves the port) | DNAT all UDP to the peer |
+  | restricted-cone   | same                            | dynamic set of contacted IPs |
+  | port-restricted   | same                            | conntrack                |
+  | symmetric         | `numgen inc` → next port per flow | conntrack              |
+  | symmetric-random  | `snat … random`                 | conntrack                |
+  | blocked           | —                               | drop UDP                 |
+
+  The suite runs the full ordered 5×5 matrix (roles matter for prediction),
+  open↔open, open↔symmetric, two peers on one LAN, blocked UDP, TCP
+  forwarding, and reuse of a burned ticket. `make perf` measures 1 GB
+  transfers through the NATs, with and without netem latency and loss.
+* `go test -tags realdht ./internal/dht` exercises the public DHT.
