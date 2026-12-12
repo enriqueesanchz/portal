@@ -4,6 +4,7 @@
 #                        blocked UDP), features (forwarding, ticket reuse)
 #   run.sh perf          throughput through NATs, with and without latency
 set -uo pipefail
+export LC_ALL=C
 cd "$(dirname "$0")"
 
 TYPES=(full-cone restricted-cone port-restricted symmetric symmetric-random)
@@ -162,14 +163,14 @@ perf_run() {
 }
 
 perf() {
-	echo "Throughput (1 GB, one way):"
+	echo "Throughput (one way, timed from the first byte):"
 	setup full-cone port-restricted
 	perf_run "open <-> open (no NAT)" pub_a pub_b 1000000000
 	perf_run "full-cone <-> port-restricted" peer_a peer_b 1000000000
-	netem delay 25ms
+	netem delay 25ms limit 100000
 	perf_run "full-cone <-> port-restricted, 50 ms RTT" peer_a peer_b 1000000000
-	netem delay 25ms loss 0.5%
-	perf_run "... 50 ms RTT and 0.5% loss each way" peer_a peer_b 300000000
+	netem delay 25ms loss 0.5% limit 100000
+	perf_run "... 50 ms RTT and 0.5% loss each way" peer_a peer_b 50000000
 }
 
 netem() { # netem ARGS: shape both routers' internet side

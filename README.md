@@ -8,24 +8,21 @@ Direct peer-to-peer tunnels between two machines, anywhere, with **no relay**.
 It either punches a direct path through the NATs/firewalls or it fails and says
 why.
 
-> **Status: experimental.** Throughput and latency have not been measured
-> yet, and the ticket authentication (see [Security](#security)) has not been
-> audited.
-
 ```
 A$ echo 'Hello, World!' | portal
-<ticket>
+TICKET
 
-B$ portal <ticket> | cat
+B$ portal TICKET | cat
 Hello, World!
 ```
 
-<!-- TODO: replace <ticket> above with a real sample so users see its length/format. -->
+A ticket is 56 lowercase base32 characters, i.e. 256 random bits plus a
+checksum that catches typos immediately.
 
 Whatever is piped into `portal` goes to the peer, and whatever the peer sends
 comes out on stdout. The ticket goes to stderr, so stdout stays clean for
 data. portal only moves bytes; buffering, rate limiting and compression are
-left to other tools:
+left to other tools that do it well:
 
 ```
 A$ ffmpeg ... -f mpegts - | mbuffer -m 64M | portal
@@ -55,8 +52,36 @@ go install github.com/enriqueesanchz/portal@latest
 
 ## Usage
 
-<!-- TODO: add `portal --help` output or a flag table (incl. whether STUN servers /
-     DHT bootstrap nodes are configurable) and example failure messages + exit codes. -->
+```
+portal [flags]            create a ticket and wait for the peer
+portal [flags] TICKET     connect to the peer that printed TICKET
+```
+
+| Flag | Meaning |
+|------|---------|
+| `-x, --expose [udp:]TARGET` | let the peer reach `TARGET` (`PORT` or `HOST:PORT`) |
+| `-L, --local [udp:]LPORT:TARGET` | listen on `127.0.0.1:LPORT`, forward to the peer's `TARGET` |
+| `--confirm` | both sides compare a code before data flows |
+| `--fifo[=PATH]` | read the data to send from a FIFO |
+| `--keylog FILE` | write TLS secrets (SSLKEYLOGFILE format) |
+| `--stun LIST` | STUN servers, comma-separated (env `PORTAL_STUN`) |
+| `--dht LIST` | DHT bootstrap nodes, comma-separated (env `PORTAL_DHT`) |
+| `--port N` | local UDP port (default: random) |
+| `--punch-timeout DURATION` | how long hole punching may take (default 20s) |
+| `-v, --verbose` | log what portal is doing |
+
+Failures say why and exit with a distinct code:
+
+| Code | Meaning | Example |
+|------|---------|---------|
+| 0 | success | |
+| 1 | other error | `portal: peer unreachable: no packets for 30s` |
+| 2 | bad usage | `portal: invalid forward "2222": want [udp:]LPORT:TARGET` |
+| 3 | ticket problem | `portal: ticket already used: it leaked, make a new one` |
+| 4 | no direct path | `portal: no direct path: both sides are behind symmetric NATs (…)` |
+| 5 | authentication or confirmation failed | `portal: code confirmation failed: peer did not confirm the code` |
+| 130 | interrupted | |
+
 
 - A ticket is valid for 15 minutes.
 - On stdin EOF, `portal` tells the peer it's done sending, keeps writing what
@@ -101,8 +126,9 @@ B$ ssh -p 2222 localhost
   to ~1.4 KB. SRT and MPEG-TS (1316 bytes) may lose their first seconds.
 
 ### Debugging
-QUIC always encrypts. `--keylog FILE` writes the TLS secrets so Wireshark can
-decrypt a capture. Treat the file as a secret.
+QUIC always encrypts. `--keylog FILE` writes the TLS secrets in the standard
+SSLKEYLOGFILE format, so tools such as Wireshark can decrypt a capture. Treat
+the file as a secret.
 
 ## Limits
 - **Both sides behind symmetric NAT** (mobile, many CGNAT and corporate
@@ -170,6 +196,19 @@ B$ portal <ticket> | zstd -d | tar x
   terminal aborts with "peer requires --confirm".
 - Without `--confirm`, the first peer to complete the handshake gets the
   data.
+
+## Development
+
+Everything runs in Docker; nothing is installed on the host.
+
+```
+make test     # unit and integration tests
+make bench    # in-process throughput benchmark
+make e2e      # real binaries across emulated NATs (docker compose)
+make perf     # 1 GB transfers through NATs, with and without latency/loss
+```
+
+Design decisions are documented in [DESIGN.md](DESIGN.md).
 
 ## License
 
