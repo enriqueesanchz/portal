@@ -1,0 +1,66 @@
+# E2E topology: two LANs behind NAT routers, joined by an "internet" that
+# hosts STUN servers and a DHT node. NAT_A / NAT_B pick each router's
+# behaviour (see nat.sh). pub_a / pub_b sit on the internet with no NAT.
+#
+#   peer_a, peer_a2 ── lan_a ── nat_a ──┐
+#                                       ├── internet ── infra, pub_a, pub_b
+#   peer_b ─────────── lan_b ── nat_b ──┘
+name: portal-e2e
+
+x-node: &node
+  image: portal-e2e
+  init: true
+  cap_add: [NET_ADMIN]
+  environment:
+    PORTAL_STUN: 203.0.113.10:3478,203.0.113.10:3479
+    PORTAL_DHT: 203.0.113.10:6881
+
+x-net: &net
+  driver_opts:
+    com.docker.network.bridge.enable_ip_masquerade: "false"
+
+networks:
+  internet: {<<: *net, ipam: {config: [{subnet: 203.0.113.0/24}]}}
+  lan_a: {<<: *net, ipam: {config: [{subnet: 10.1.0.0/24}]}}
+  lan_b: {<<: *net, ipam: {config: [{subnet: 10.2.0.0/24}]}}
+
+services:
+  infra:
+    <<: *node
+    build: {context: ../.., dockerfile: docker/Dockerfile, target: e2e}
+    command: portal-infra
+    networks: {internet: {ipv4_address: 203.0.113.10}}
+  nat_a:
+    <<: *node
+    command: nat.sh router ${NAT_A:-port-restricted}
+    sysctls: [net.ipv4.ip_forward=1]
+    networks:
+      internet: {ipv4_address: 203.0.113.2}
+      lan_a: {ipv4_address: 10.1.0.2}
+  nat_b:
+    <<: *node
+    command: nat.sh router ${NAT_B:-port-restricted}
+    sysctls: [net.ipv4.ip_forward=1]
+    networks:
+      internet: {ipv4_address: 203.0.113.3}
+      lan_b: {ipv4_address: 10.2.0.2}
+  peer_a:
+    <<: *node
+    command: nat.sh peer 10.1.0.2
+    networks: {lan_a: {ipv4_address: 10.1.0.10}}
+  peer_a2:
+    <<: *node
+    command: nat.sh peer 10.1.0.2
+    networks: {lan_a: {ipv4_address: 10.1.0.11}}
+  peer_b:
+    <<: *node
+    command: nat.sh peer 10.2.0.2
+    networks: {lan_b: {ipv4_address: 10.2.0.10}}
+  pub_a:
+    <<: *node
+    command: sleep infinity
+    networks: {internet: {ipv4_address: 203.0.113.20}}
+  pub_b:
+    <<: *node
+    command: sleep infinity
+    networks: {internet: {ipv4_address: 203.0.113.21}}

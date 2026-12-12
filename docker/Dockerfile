@@ -16,6 +16,6 @@ RUN --mount=type=cache,target=/cache \
 
 # Image used by the e2e scenarios: peers, NAT routers and infra share it.
 FROM alpine:3.22 AS e2e
-RUN apk add --no-cache nftables iproute2 netcat-openbsd coreutils bash
+RUN apk add --no-cache nftables iproute2 iproute2-tc netcat-openbsd coreutils bash
 COPY --from=build /out/ /usr/local/bin/
-COPY test/e2e/nat.sh /usr/local/bin/nat.sh
+COPY --chmod=755 test/e2e/nat.sh /usr/local/bin/nat.sh
