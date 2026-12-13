@@ -56,11 +56,15 @@ var ErrUDPBlocked = errors.New("no STUN server answered: outbound UDP seems bloc
 // how sequential port allocation is detected) and classifies the NAT.
 func (s *Socket) Discover(ctx context.Context, servers []string) (NAT, error) {
 	var mapped []netip.AddrPort
+	var resolveErr error
+	resolved := 0
 	for _, srv := range servers {
 		addr, err := resolve(ctx, srv)
 		if err != nil {
+			resolveErr = err
 			continue
 		}
+		resolved++
 		qctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		m, err := s.stunQuery(qctx, addr)
 		cancel()
@@ -71,7 +75,10 @@ func (s *Socket) Discover(ctx context.Context, servers []string) (NAT, error) {
 			return NAT{}, ctx.Err()
 		}
 	}
-	if len(mapped) == 0 {
+	switch {
+	case resolved == 0 && resolveErr != nil:
+		return NAT{}, fmt.Errorf("no STUN server could be resolved, check DNS: %w", resolveErr)
+	case len(mapped) == 0:
 		return NAT{}, ErrUDPBlocked
 	}
 	return classify(mapped, s.Port(), localAddrs()), nil
