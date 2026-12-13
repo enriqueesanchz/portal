@@ -1,7 +1,17 @@
 # Every target runs inside Docker; nothing is installed on the host.
 DEV := UID=$(shell id -u) GID=$(shell id -g) docker compose -f docker/dev.compose.yaml run --rm dev
 
-.PHONY: test vet bench e2e perf shell tidy down
+.PHONY: build test vet bench e2e perf shell tidy down
+
+# make build [GOOS=android GOARCH=arm64]: static binary in the repo root,
+# named portal or portal-GOOS-GOARCH when cross-compiling.
+GOOS ?=
+GOARCH ?=
+HOST_ARCH := $(subst aarch64,arm64,$(subst x86_64,amd64,$(shell uname -m)))
+BIN := portal$(if $(GOOS)$(GOARCH),-$(or $(GOOS),linux)-$(or $(GOARCH),$(HOST_ARCH)))$(if $(filter windows,$(GOOS)),.exe)
+
+build:
+	$(DEV) env GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -ldflags='-s -w' -o $(BIN) .
 
 test:
 	$(DEV) go test ./...

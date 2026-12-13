@@ -202,6 +202,7 @@ B$ portal <ticket> | zstd -d | tar x
 Everything runs in Docker; nothing is installed on the host.
 
 ```
+make build    # ./portal (cross: make build GOOS=android GOARCH=arm64)
 make test     # unit and integration tests
 make bench    # in-process throughput benchmark
 make e2e      # real binaries across emulated NATs (docker compose)
