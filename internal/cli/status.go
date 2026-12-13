@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/enriqueesanchz/portal/internal/connect"
 )
@@ -20,6 +21,7 @@ type status struct {
 	live   bool
 	color  bool
 	quiet  bool
+	width  func() int // terminal columns, 0 if unknown
 	active []step
 	last   connect.Step // highest finished step, -1 for none
 	ticker func() string
@@ -239,9 +241,38 @@ func (s *status) redraw() {
 	case s.ticker != nil:
 		line = s.ticker()
 	}
+	// A line longer than the terminal wraps, and only its last row could be
+	// erased on the next redraw.
+	if s.width != nil {
+		if w := s.width(); w > 1 {
+			line = truncate(line, w-1)
+		}
+	}
 	s.clear()
 	if line != "" {
 		fmt.Fprint(s.w, line)
 		s.drawn = true
 	}
+}
+
+// truncate cuts line to n visible characters, skipping escape sequences.
+func truncate(line string, n int) string {
+	visible := 0
+	for i := 0; i < len(line); {
+		if line[i] == '\x1b' {
+			j := strings.IndexByte(line[i:], 'm')
+			if j < 0 {
+				break
+			}
+			i += j + 1
+			continue
+		}
+		if visible == n {
+			return line[:i] + reset
+		}
+		_, size := utf8.DecodeRuneInString(line[i:])
+		i += size
+		visible++
+	}
+	return line
 }

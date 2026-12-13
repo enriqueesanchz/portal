@@ -67,3 +67,13 @@ func TestTicketSplitBySpaces(t *testing.T) {
 		t.Fatal("a ticket plus another word was accepted")
 	}
 }
+
+func TestTruncateKeepsEscapes(t *testing.T) {
+	line := "\x1b[36m⠋\x1b[0m Sending your address · Opening"
+	if got := truncate(line, 9); got != "\x1b[36m⠋\x1b[0m Sending\x1b[0m" {
+		t.Errorf("got %q", got)
+	}
+	if got := truncate("short", 10); got != "short" {
+		t.Errorf("got %q", got)
+	}
+}

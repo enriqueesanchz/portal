@@ -245,11 +245,15 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		}}))
 	// Spinners and colours only on a terminal, and not mixed with -v logs.
 	errTTY := false
+	var width func() int
 	if f, ok := stderr.(*os.File); ok {
 		errTTY = isTerminal(f) && enableANSI(f)
+		fd := f.Fd()
+		width = func() int { return termWidth(fd) }
 	}
 	live := errTTY && !o.verbose
 	st := newStatus(stderr, live, live && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb", o.quiet)
+	st.width = width
 	defer func() {
 		if err != nil {
 			st.fail()

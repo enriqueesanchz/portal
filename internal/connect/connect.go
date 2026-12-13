@@ -144,6 +144,7 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	created := time.Now()
 	ex := rendezvous.NewExchange(cfg.Store, keys)
 	self := sock.LocalPeer(nat)
+	cfg.Log.Debug("our candidates", "addrs", self.Addrs)
 	ctx, cancel := context.WithDeadline(ctx, created.Add(ticket.Lifetime))
 	defer cancel()
 
@@ -319,7 +320,9 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	answered := make(chan error, 1)
 	go func() {
 		<-prepared
-		err := ex.Publish(jctx, ticket.Join, rendezvous.Record{Created: host.Created, Peer: sock.LocalPeer(nat)})
+		self := sock.LocalPeer(nat)
+		cfg.Log.Debug("our candidates", "addrs", self.Addrs)
+		err := ex.Publish(jctx, ticket.Join, rendezvous.Record{Created: host.Created, Peer: self})
 		if err == nil {
 			cfg.Progress(Event{Step: StepAnswer, Done: true})
 		}

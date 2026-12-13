@@ -132,18 +132,29 @@ func resolve(ctx context.Context, hostport string) (netip.AddrPort, error) {
 
 // localAddrs returns the usable unicast addresses of this host.
 func localAddrs() []netip.Addr {
-	ifas, _ := net.InterfaceAddrs()
 	var out []netip.Addr
+	add := func(ip netip.Addr) {
+		ip = ip.Unmap()
+		if ip.IsValid() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsMulticast() &&
+			!ip.IsUnspecified() && !slices.Contains(out, ip) {
+			out = append(out, ip)
+		}
+	}
+	// Listing interfaces fails on Android 11+, where apps may not read the
+	// interface list over netlink.
+	ifas, _ := net.InterfaceAddrs()
 	for _, a := range ifas {
-		p, err := netip.ParsePrefix(a.String())
-		if err != nil {
-			continue
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			add(p.Addr())
 		}
-		ip := p.Addr().Unmap()
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
-			continue
+	}
+	// Connecting a UDP socket sends nothing but makes the kernel pick the
+	// source address it would use, which works everywhere.
+	for _, dst := range []string{"192.0.2.1:9", "[2001:db8::1]:9"} {
+		if c, err := net.Dial("udp", dst); err == nil {
+			add(c.LocalAddr().(*net.UDPAddr).AddrPort().Addr())
+			c.Close()
 		}
-		out = append(out, ip)
 	}
 	return out
 }

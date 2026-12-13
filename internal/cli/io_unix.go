@@ -23,6 +23,15 @@ const haveFIFO = true
 // all handle them.
 func enableANSI(*os.File) bool { return true }
 
+// termWidth returns the number of columns of the terminal on fd, or 0.
+func termWidth(fd uintptr) int {
+	ws, err := unix.IoctlGetWinsize(int(fd), unix.TIOCGWINSZ)
+	if err != nil {
+		return 0
+	}
+	return int(ws.Col)
+}
+
 func isTerminal(f *os.File) bool {
 	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
 	return err == nil
