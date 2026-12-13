@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"io"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/enriqueesanchz/portal/internal/connect"
+	"github.com/enriqueesanchz/portal/internal/ticket"
 )
 
 // screen replays carriage returns and line erases like a terminal would.
@@ -52,5 +54,16 @@ func TestStatusPlainAndQuiet(t *testing.T) {
 		if b.String() != want || regexp.MustCompile("\x1b").MatchString(b.String()) {
 			t.Errorf("quiet=%v: got %q, want %q", quiet, b.String(), want)
 		}
+	}
+}
+
+func TestTicketSplitBySpaces(t *testing.T) {
+	tk := ticket.New().String()
+	o, err := parse([]string{tk[:20], "-v", tk[20:40], tk[40:]}, io.Discard)
+	if err != nil || o.ticket != tk || !o.verbose {
+		t.Fatalf("split ticket: %v, %+v", err, o)
+	}
+	if _, err := parse([]string{tk, "extra"}, io.Discard); err == nil {
+		t.Fatal("a ticket plus another word was accepted")
 	}
 }

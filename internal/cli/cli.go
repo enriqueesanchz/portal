@@ -124,18 +124,27 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 
 	// The flag package stops at the first positional argument; the ticket
 	// may come before flags (`portal TICKET -L 2222:22`), so resume after it.
+	// A ticket pasted from a chat or a phone keyboard may have picked up
+	// spaces and reach us as several words: they are joined, and
+	// ticket.Parse decides whether they make one ticket.
+	var words []string
 	for {
 		if err := fs.Parse(args); err != nil {
 			return nil, err
 		}
 		if fs.NArg() == 0 {
-			return o, nil
+			break
 		}
-		if o.ticket != "" {
-			return nil, errors.New("only one ticket may be given")
-		}
-		o.ticket, args = fs.Arg(0), fs.Args()[1:]
+		words, args = append(words, fs.Arg(0)), fs.Args()[1:]
 	}
+	o.ticket = strings.Join(words, "")
+	if len(words) > 1 {
+		if _, err := ticket.Parse(o.ticket); err != nil {
+			return nil, fmt.Errorf("expected one ticket, got %d words that don't form one: %s",
+				len(words), strings.Join(words, " "))
+		}
+	}
+	return o, nil
 }
 
 func split(s string) []string {
