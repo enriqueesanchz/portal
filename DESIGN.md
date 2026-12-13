@@ -203,6 +203,14 @@ at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
   reading while data is buffered and reports EOF after 50 ms of silence. A
   pipe on stdin is switched to non-blocking for the same reason. A second
   Ctrl+C kills the process.
+* **Platforms:** only terminal detection, the `--confirm` prompt, FIFOs and
+  non-blocking stdin are OS-specific (`internal/cli/io_*.go`). Unix systems
+  share one file, and only the termios ioctl differs (`TCGETS` vs
+  `TIOCGETA`). Windows asks on `CONIN$`/`CONOUT$` and has no `--fifo`: its
+  named pipes can't be appended to with `>>`, which is the point of the
+  flag. There, a user on a terminal types the data instead. E2E runs on
+  Linux only, and the other targets are checked by cross-compiling and
+  vetting.
 * Exit codes: 0 ok, 1 error, 2 usage, 3 ticket (invalid, expired, unknown,
   used), 4 no direct path or UDP blocked, 5 authentication or confirmation,
   130 interrupted.

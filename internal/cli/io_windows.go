@@ -1,0 +1,49 @@
+package cli
+
+import (
+	"errors"
+	"io"
+	"os"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/enriqueesanchz/portal/internal/connect"
+)
+
+// Windows has named pipes, but not FIFOs that any program can append to with
+// >>, which is the point of --fifo.
+const haveFIFO = false
+
+func isTerminal(f *os.File) bool {
+	var mode uint32
+	return windows.GetConsoleMode(windows.Handle(f.Fd()), &mode) == nil
+}
+
+// terminalPrompt asks on the console, since stdin and stdout usually carry
+// data.
+func terminalPrompt() connect.Prompter {
+	return ttyPrompt(func() (io.ReadWriteCloser, error) {
+		in, err := os.OpenFile("CONIN$", os.O_RDWR, 0)
+		if err != nil {
+			return nil, err
+		}
+		out, err := os.OpenFile("CONOUT$", os.O_RDWR, 0)
+		if err != nil {
+			in.Close()
+			return nil, err
+		}
+		return console{in, out}, nil
+	})
+}
+
+type console struct{ in, out *os.File }
+
+func (c console) Read(p []byte) (int, error)  { return c.in.Read(p) }
+func (c console) Write(p []byte) (int, error) { return c.out.Write(p) }
+func (c console) Close() error                { return errors.Join(c.in.Close(), c.out.Close()) }
+
+func openFIFO(string) (*os.File, string, error) {
+	return nil, "", errors.New("--fifo is not supported on Windows")
+}
+
+func pollable(f *os.File) *os.File { return f }

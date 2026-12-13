@@ -44,7 +44,9 @@ Does the other side show the same code? [y/N]
 
 ## Install
 
-Linux only for now. Requires Go 1.26+.
+Linux (including Android via Termux), macOS, the BSDs and Windows. Requires
+Go 1.26+. Only Linux is tested end to end; the rest are compile-checked. On
+Windows there is no `--fifo`: pipe the data in, or type it.
 
 ```
 go install github.com/enriqueesanchz/portal@latest

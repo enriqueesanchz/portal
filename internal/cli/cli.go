@@ -255,8 +255,9 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	}
 
 	// FIFO mode when asked, or when there is nothing else to read from.
+	// Without FIFOs (Windows) a terminal user types the data instead.
 	inTTY, outTTY := isTerminal(stdin), isTerminal(stdout)
-	if o.fifo.set || (inTTY && outTTY && len(topts.Expose)+len(topts.Local) == 0) {
+	if o.fifo.set || (haveFIFO && inTTY && outTTY && len(topts.Expose)+len(topts.Local) == 0) {
 		f, path, err := openFIFO(o.fifo.path)
 		if err != nil {
 			return fmt.Errorf("creating FIFO: %w", err)
@@ -265,7 +266,7 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		defer f.Close()
 		topts.Input = drainOnCancel(ctx, f)
 		cfg.OnTicket = func(t ticket.Ticket) { info("%s\nfifo: %s", t, path) }
-	} else if !inTTY {
+	} else if !inTTY || !haveFIFO {
 		topts.Input = drainOnCancel(ctx, pollable(stdin))
 	}
 	if cfg.OnTicket == nil {

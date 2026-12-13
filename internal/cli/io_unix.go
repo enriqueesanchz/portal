@@ -1,51 +1,32 @@
+//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly
+
 package cli
 
 import (
-	"bufio"
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/enriqueesanchz/portal/internal/connect"
 )
 
+const haveFIFO = true
+
 func isTerminal(f *os.File) bool {
-	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
 	return err == nil
 }
 
 // terminalPrompt asks on /dev/tty, since stdin and stdout usually carry data.
 func terminalPrompt() connect.Prompter {
-	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err != nil {
-		return nil
-	} else {
-		tty.Close()
-	}
-	return func(_ netip.Addr, _ string) (bool, error) {
-		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-		if err != nil {
-			return false, err
-		}
-		defer tty.Close()
-		fmt.Fprint(tty, "Does the other side show the same code? [y/N] ")
-		line, err := bufio.NewReader(tty).ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return false, err
-		}
-		answer := strings.ToLower(strings.TrimSpace(line))
-		return answer == "y" || answer == "yes", nil
-	}
+	return ttyPrompt(func() (io.ReadWriteCloser, error) { return os.OpenFile("/dev/tty", os.O_RDWR, 0) })
 }
 
 // openFIFO creates a FIFO only we can write to and opens it read-write, so
@@ -98,34 +79,4 @@ func pollable(f *os.File) *os.File {
 		return f
 	}
 	return os.NewFile(fd, f.Name())
-}
-
-// drainIdle is how long an interrupted input may stay silent before it is
-// considered drained.
-const drainIdle = 50 * time.Millisecond
-
-type drainReader struct {
-	ctx context.Context
-	f   *os.File
-}
-
-// drainOnCancel makes f return io.EOF once ctx is done and the data already
-// written to it has been read: Ctrl+C flushes instead of dropping data.
-func drainOnCancel(ctx context.Context, f *os.File) io.Reader {
-	if f.SetReadDeadline(time.Time{}) != nil {
-		return f // not pollable: on Ctrl+C the tunnel's grace period applies
-	}
-	context.AfterFunc(ctx, func() { f.SetReadDeadline(time.Now().Add(drainIdle)) })
-	return &drainReader{ctx, f}
-}
-
-func (d *drainReader) Read(p []byte) (int, error) {
-	if d.ctx.Err() != nil {
-		d.f.SetReadDeadline(time.Now().Add(drainIdle))
-	}
-	n, err := d.f.Read(p)
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return n, io.EOF
-	}
-	return n, err
 }
