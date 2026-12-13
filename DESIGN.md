@@ -112,6 +112,24 @@ Measured on the public DHT, the ticket appears in ~0.1 s, and a joiner
 connects in ~1 s once the host's record is up. Both used to take 5–9 s and
 12–17 s.
 
+Compared with libtorrent, which most torrent clients use, these lookups
+are already at least as aggressive. Ideas considered and left out:
+
+* **Remembering good nodes between runs.** Torrent clients keep a routing
+  table on disk, so each lookup starts near its target. Every portal run
+  starts from the bootstrap servers. A cache would save maybe 0.1–0.3 s of
+  a ~1 s lookup. Its real value is resilience: portal can't reach the DHT
+  if all bootstrap servers are down or blocked. Worth adding if that ever
+  happens, at the cost of a state file in the user's cache directory.
+* **A longer full timeout.** libtorrent waits 15 s and we wait 1 s. Slow
+  queries no longer hold a slot, so waiting longer would cost nothing, but
+  no benefit has been measured.
+* **Ignoring nodes from nearby IP ranges** (libtorrent's
+  `dht_restrict_search_ips`) hardens against Sybil attacks. Records are
+  encrypted and signed, so an attacker can at most hide a record, not
+  forge one.
+* **IPv6 DHT (BEP 32).** It only matters on networks without IPv4.
+
 `dht.Node` is a minimal storing node. It exists for the e2e tests and for
 private deployments (`--dht`), not to join the public DHT.
 
