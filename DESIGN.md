@@ -94,8 +94,12 @@ has no dependencies, and does two things generic libraries don't:
   holding a stale record still gets "ticket already used".
 * **`Prepare` before `Put`.** Finding where an item goes is the slow part of
   a `Put` and doesn't need the value. The joiner starts it for its own slot
-  at launch, alongside the host lookup and STUN, so publishing later takes
-  one round trip.
+  at launch, alongside the host lookup and STUN. `Prepare` returns as soon
+  as early nodes are known (≤1.5 s), so publishing takes one round trip.
+  The lookup goes on in the background and stores the item again on the
+  confirmed closest nodes. Measured on the public DHT, a host that needs
+  the joiner's record learns it ~2 s after the joiner starts, instead of
+  ~5 s.
 
 Nothing waits on the DHT that doesn't have to. The host prints the ticket
 before publishing its record: the joiner polls for up to 45 s, and passing a

@@ -56,6 +56,7 @@ type Client struct {
 	mu      sync.Mutex
 	closest map[nodeID][]answer // last full lookup's answer, per target
 	gets    map[nodeID]int
+	items   map[nodeID]*putItem // last item Put, per target
 }
 
 // NewClient opens a UDP socket for DHT traffic. It is separate from the
@@ -65,7 +66,7 @@ func NewClient(bootstrap []string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{bootstrap: bootstrap, closest: map[nodeID][]answer{}, gets: map[nodeID]int{}}
+	c := &Client{bootstrap: bootstrap, closest: map[nodeID][]answer{}, gets: map[nodeID]int{}, items: map[nodeID]*putItem{}}
 	rand.Read(c.id[:])
 	c.rpc = newRPC(conn, nil)
 	return c, nil
@@ -89,48 +90,70 @@ func (c *Client) Put(ctx context.Context, priv ed25519.PrivateKey, value []byte,
 	}
 	pub := priv.Public().(ed25519.PublicKey)
 	target := targetOf(pub)
-	sig := ed25519.Sign(priv, signedPart(seq, string(value)))
-	// Updates reuse the nodes (and write tokens) of the previous Put.
+	it := &putItem{pub: pub, sig: ed25519.Sign(priv, signedPart(seq, string(value))),
+		value: value, seq: seq, on: map[netip.AddrPort]bool{}}
+	// Updates reuse the nodes (and write tokens) of the previous Put or of
+	// a Prepare, which also stores it again on better nodes it finds later.
 	c.mu.Lock()
 	cached := c.closest[target]
+	c.items[target] = it
 	c.mu.Unlock()
-	if len(cached) > 0 && c.store(ctx, cached, pub, sig, value, seq) > 0 {
+	if len(cached) > 0 && c.storeItem(ctx, it, cached) > 0 {
 		return nil
 	}
 	// A getter walks towards the same target, so a copy on the closest
 	// nodes found after earlyStore is usually found long before the lookup
 	// has confirmed the k closest. Those get a copy at the end anyway.
 	var early sync.WaitGroup
-	var mu sync.Mutex
-	storedOn := map[netip.AddrPort]bool{}
-	stored := 0
-	storeOn := func(nodes []answer) {
-		mu.Lock()
-		nodes = slices.DeleteFunc(slices.Clone(nodes), func(a answer) bool { return storedOn[a.addr] })
-		for _, a := range nodes {
-			storedOn[a.addr] = true
-		}
-		mu.Unlock()
-		n := c.store(ctx, nodes, pub, sig, value, seq)
-		mu.Lock()
-		stored += n
-		mu.Unlock()
-	}
 	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{
-		early: func(nodes []answer) { early.Go(func() { storeOn(nodes) }) },
+		early: func(nodes []answer) { early.Go(func() { c.storeItem(ctx, it, nodes) }) },
 	})
 	if err == nil {
-		storeOn(nodes)
+		c.storeItem(ctx, it, nodes)
 		c.remember(target, nodes)
 	}
 	early.Wait()
-	switch {
+	switch stored, asked := it.count(); {
 	case stored > 0:
 		return nil
 	case err != nil:
 		return err
+	default:
+		return fmt.Errorf("dht: no node stored the item (of %d asked)", asked)
 	}
-	return fmt.Errorf("dht: no node stored the item (of %d asked)", len(storedOn))
+}
+
+// putItem is a signed item and the nodes it has been sent to.
+type putItem struct {
+	pub        ed25519.PublicKey
+	sig, value []byte
+	seq        int64
+
+	mu     sync.Mutex
+	on     map[netip.AddrPort]bool
+	stored int
+}
+
+func (it *putItem) count() (stored, asked int) {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.stored, len(it.on)
+}
+
+// storeItem stores it on those nodes that don't have it yet and returns
+// how many nodes have stored it so far.
+func (c *Client) storeItem(ctx context.Context, it *putItem, nodes []answer) int {
+	it.mu.Lock()
+	nodes = slices.DeleteFunc(slices.Clone(nodes), func(a answer) bool { return it.on[a.addr] })
+	for _, a := range nodes {
+		it.on[a.addr] = true
+	}
+	it.mu.Unlock()
+	n := c.store(ctx, nodes, it.pub, it.sig, it.value, it.seq)
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.stored += n
+	return it.stored
 }
 
 func (c *Client) store(ctx context.Context, nodes []answer, pub ed25519.PublicKey, sig, value []byte, seq int64) int {
@@ -156,16 +179,48 @@ func (c *Client) store(ctx context.Context, nodes []answer, pub ed25519.PublicKe
 	return stored
 }
 
-// Prepare finds the nodes that will store pub's item, so that a later Put
-// needs one round trip instead of a multi-second lookup.
+// Prepare starts finding the nodes that will store pub's item, so that a
+// later Put needs one round trip instead of a multi-second lookup. It
+// returns once the closest nodes found so far can take a Put (after
+// earlyStore at most); the lookup goes on until ctx ends, and an item Put
+// in the meantime is stored again on the closest nodes it finally finds.
 func (c *Client) Prepare(ctx context.Context, pub ed25519.PublicKey) error {
 	target := targetOf(pub)
-	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{})
-	if err != nil {
-		return err
+	ready := make(chan error, 1)
+	signal := func(err error) {
+		select {
+		case ready <- err:
+		default:
+		}
 	}
-	c.remember(target, nodes)
-	return nil
+	go func() {
+		nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{
+			early: func(nodes []answer) {
+				if len(nodes) > 0 {
+					c.remember(target, nodes)
+					signal(nil)
+				}
+			},
+		})
+		if err != nil {
+			signal(err)
+			return
+		}
+		c.remember(target, nodes)
+		signal(nil)
+		c.mu.Lock()
+		it := c.items[target]
+		c.mu.Unlock()
+		if it != nil {
+			c.storeItem(ctx, it, nodes)
+		}
+	}()
+	select {
+	case err := <-ready:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Get returns a value stored under pub: the first valid one found, not
