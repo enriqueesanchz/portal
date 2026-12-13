@@ -19,6 +19,10 @@ import (
 
 const haveFIFO = true
 
+// enableANSI reports whether escape sequences work on f; terminals on Unix
+// all handle them.
+func enableANSI(*os.File) bool { return true }
+
 func isTerminal(f *os.File) bool {
 	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
 	return err == nil

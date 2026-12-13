@@ -37,8 +37,8 @@ another channel) and answer `y`:
 
 ```
 A$ echo 'Hello, World!' | portal --confirm
-<ticket>
-Peer connected from 203.0.113.7. Code: <code>
+...
+Peer at 203.0.113.7. Code: 4821 0937
 Does the other side show the same code? [y/N]
 ```
 
@@ -70,7 +70,28 @@ portal [flags] TICKET     connect to the peer that printed TICKET
 | `--dht LIST` | DHT bootstrap nodes, comma-separated (env `PORTAL_DHT`) |
 | `--port N` | local UDP port (default: random) |
 | `--punch-timeout DURATION` | how long hole punching may take (default 20s) |
-| `-v, --verbose` | log what portal is doing |
+| `-q, --quiet` | print only the ticket and errors |
+| `-v, --verbose` | log protocol details |
+
+Progress goes to stderr. On a terminal it looks like this, with a spinner
+while a step runs and a live rate during the transfer:
+
+```
+$ portal < video.mkv
+✓ Public address 198.51.100.4:41234 · cone NAT
+✓ Published to the DHT  6.1s
+
+TICKET
+On the other side, run: portal TICKET · valid 15 min, one use
+
+✓ Peer found · behind a symmetric NAT  12.4s
+✓ Direct path to 203.0.113.7:50123
+✓ Peer connected from 203.0.113.7 · rtt 23 ms · post-quantum encrypted
+✓ Sent 1.2 GB in 41.3s · 29.1 MB/s
+```
+
+When stderr is not a terminal, the same steps come as plain lines, and the
+ticket always has a line to itself. Colours follow `NO_COLOR`.
 
 Failures say why and exit with a distinct code:
 

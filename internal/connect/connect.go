@@ -29,12 +29,37 @@ var (
 	ErrNotFound = errors.New("ticket not found: mistyped, expired, or the other side is not running")
 )
 
+// Step is a stage of setting up a session, reported through Config.Progress.
+type Step int
+
+const (
+	StepNetwork Step = iota // STUN: our public address and NAT
+	StepPublish             // host: publishing our record to the DHT
+	StepWait                // host: waiting for the joiner's record
+	StepLookup              // joiner: fetching the host's record
+	StepAnswer              // joiner: publishing our record for the host
+	StepPunch               // probing until a path answers
+	StepSecure              // QUIC handshake and ticket authentication
+)
+
+// Event reports that a step started or finished. Steps may overlap: the
+// joiner runs StepLookup and StepNetwork concurrently.
+type Event struct {
+	Step    Step
+	Done    bool
+	NAT     punch.NAT      // StepNetwork: ours
+	PeerNAT punch.Kind     // StepWait, StepLookup: the peer's
+	Addr    netip.AddrPort // StepPunch, StepSecure: the peer's address
+	Expires time.Time      // StepWait: when the ticket expires
+	RTT     time.Duration  // StepSecure: estimated from the handshake
+}
+
 // Config configures either side.
 type Config struct {
 	STUN         []string
 	Store        rendezvous.Store
 	Log          *slog.Logger
-	Info         func(string, ...any) // user-facing messages (stderr)
+	Progress     func(Event) // may be called from several goroutines
 	Confirm      bool
 	Prompt       Prompter
 	KeyLog       io.Writer
@@ -48,8 +73,8 @@ func (c *Config) defaults() {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	if c.Info == nil {
-		c.Info = func(string, ...any) {}
+	if c.Progress == nil {
+		c.Progress = func(Event) {}
 	}
 	if c.FindTimeout == 0 {
 		c.FindTimeout = 45 * time.Second
@@ -89,12 +114,14 @@ func start(ctx context.Context, cfg *Config) (*punch.Socket, punch.NAT, error) {
 	if err != nil {
 		return nil, punch.NAT{}, err
 	}
+	cfg.Progress(Event{Step: StepNetwork})
 	nat, err := sock.Discover(ctx, cfg.STUN)
 	if err != nil {
 		sock.Close()
 		return nil, punch.NAT{}, err
 	}
 	cfg.Log.Debug("nat discovered", "kind", nat.Kind, "mapped", nat.Mapped, "delta", nat.Delta, "port", sock.Port())
+	cfg.Progress(Event{Step: StepNetwork, Done: true, NAT: nat})
 	return sock, nat, nil
 }
 
@@ -117,12 +144,15 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	created := time.Now()
 	ex := rendezvous.NewExchange(cfg.Store, keys)
 	self := sock.LocalPeer(nat)
+	cfg.Progress(Event{Step: StepPublish})
 	if err := ex.Publish(ctx, ticket.Host, rendezvous.Record{Created: created, Peer: self}); err != nil {
 		return nil, fmt.Errorf("publishing to the DHT: %w", err)
 	}
+	cfg.Progress(Event{Step: StepPublish, Done: true})
 	if cfg.OnTicket != nil {
 		cfg.OnTicket(t)
 	}
+	cfg.Progress(Event{Step: StepWait, Expires: created.Add(ticket.Lifetime)})
 
 	ctx, cancel := context.WithDeadline(ctx, created.Add(ticket.Lifetime))
 	defer cancel()
@@ -166,10 +196,12 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 			return
 		}
 		cfg.Log.Debug("peer record", "nat", rec.Peer.NAT.Kind, "addrs", rec.Peer.Addrs)
+		cfg.Progress(Event{Step: StepWait, Done: true, PeerNAT: rec.Peer.NAT.Kind})
 		if err := punch.Feasible(nat.Kind, rec.Peer.NAT.Kind); err != nil {
 			failed <- err
 			return
 		}
+		cfg.Progress(Event{Step: StepPunch})
 		prober.AddPeer(rec.Peer)
 		select {
 		case <-time.After(cfg.PunchTimeout + 10*time.Second):
@@ -204,15 +236,19 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 		return nil, err
 	}
 	sess.Conn = conn
+	remote := addrOf(conn.RemoteAddr())
+	cfg.Progress(Event{Step: StepPunch, Done: true, Addr: remote})
+	cfg.Progress(Event{Step: StepSecure, Addr: remote})
 	actx, acancel := context.WithTimeout(ctx, 10*time.Second)
 	defer acancel()
 	if sess.Control, err = conn.AcceptStream(actx); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
-	if err := authenticate(ctx, conn, sess.Control, keys, ticket.Host, cfg.Confirm, cfg.Prompt, cfg.Info); err != nil {
+	if err := authenticate(ctx, conn, sess.Control, keys, ticket.Host, cfg.Confirm, cfg.Prompt); err != nil {
 		conn.CloseWithError(1, "authentication failed")
 		return nil, err
 	}
+	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: remote, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }
 
@@ -225,6 +261,7 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	var host rendezvous.Record
 	var hostErr error
 	found := make(chan struct{})
+	cfg.Progress(Event{Step: StepLookup})
 	go func() {
 		defer close(found)
 		fctx, fcancel := context.WithTimeout(ctx, cfg.FindTimeout)
@@ -255,15 +292,19 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 		return nil, ErrExpired
 	}
 	cfg.Log.Debug("host record", "nat", host.Peer.NAT.Kind, "addrs", host.Peer.Addrs)
+	cfg.Progress(Event{Step: StepLookup, Done: true, PeerNAT: host.Peer.NAT.Kind})
 
 	// Publish even when punching is hopeless, so the host learns why.
+	cfg.Progress(Event{Step: StepAnswer})
 	if err := ex.Publish(ctx, ticket.Join, rendezvous.Record{Created: host.Created, Peer: sock.LocalPeer(nat)}); err != nil {
 		return nil, fmt.Errorf("publishing to the DHT: %w", err)
 	}
+	cfg.Progress(Event{Step: StepAnswer, Done: true})
 	if err := punch.Feasible(nat.Kind, host.Peer.NAT.Kind); err != nil {
 		return nil, err
 	}
 
+	cfg.Progress(Event{Step: StepPunch})
 	prober := punch.NewProber(sock, keys, ticket.Join, cfg.Log)
 	prober.AddPeer(host.Peer)
 	pctx, pcancel := context.WithTimeout(ctx, cfg.PunchTimeout)
@@ -285,6 +326,8 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	}
 	prober.Stop()
 	cfg.Log.Debug("path validated", "addr", addr)
+	cfg.Progress(Event{Step: StepPunch, Done: true, Addr: addr})
+	cfg.Progress(Event{Step: StepSecure, Addr: addr})
 
 	tlsConf, err := tlsConfig(cfg.KeyLog)
 	if err != nil {
@@ -298,10 +341,11 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	if sess.Control, err = conn.OpenStreamSync(ctx); err != nil {
 		return nil, err
 	}
-	if err := authenticate(ctx, conn, sess.Control, keys, ticket.Join, cfg.Confirm, cfg.Prompt, cfg.Info); err != nil {
+	if err := authenticate(ctx, conn, sess.Control, keys, ticket.Join, cfg.Confirm, cfg.Prompt); err != nil {
 		conn.CloseWithError(1, "authentication failed")
 		return nil, err
 	}
+	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: addr, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }
 

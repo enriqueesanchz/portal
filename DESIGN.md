@@ -211,6 +211,21 @@ at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
   flag. There, a user on a terminal types the data instead. E2E runs on
   Linux only, and the other targets are checked by cross-compiling and
   vetting.
+* **Progress output.** `connect` reports steps as typed events
+  (`Config.Progress`) and knows nothing about terminals. The CLI's renderer
+  keeps the steps in progress on one spinner line, redrawn in place, and
+  turns finished ones into `✓` lines. It shows what helps someone act: our
+  public address and NAT type (with a warning when it limits who can
+  connect), what we're waiting for with a countdown or a clock, the peer's
+  NAT and address, and the transfer totals and rate. STUN servers, DHT
+  nodes and probe counts stay behind `-v`, which turns the spinner off so
+  it doesn't fight the log lines. Received data may reach the same terminal,
+  directly or through a pipe (`portal T | cat`), and portal can't tell
+  whether the program behind a pipe prints. So the live line is removed
+  just before the first received byte is written there, as it is at the
+  end when the summary replaces it.
+  Off a terminal, only finished steps are printed, as plain lines, and the
+  ticket always has its own line so scripts can grep it.
 * Exit codes: 0 ok, 1 error, 2 usage, 3 ticket (invalid, expired, unknown,
   used), 4 no direct path or UDP blocked, 5 authentication or confirmation,
   130 interrupted.

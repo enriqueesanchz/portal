@@ -83,7 +83,7 @@ type Prompter func(remote netip.Addr, code string) (bool, error)
 // where the exporter value is unique to this TLS session: a man in the
 // middle runs two sessions with different exporters, so it can't forward
 // the MACs, and it can't compute them without the ticket.
-func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys ticket.Keys, role ticket.Role, confirm bool, prompt Prompter, log func(string, ...any)) error {
+func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys ticket.Keys, role ticket.Role, confirm bool, prompt Prompter) error {
 	state := conn.ConnectionState().TLS
 	ekm, err := state.ExportKeyingMaterial(exporter, nil, 32)
 	if err != nil {
@@ -112,9 +112,7 @@ func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys 
 		return ErrAuth
 	}
 
-	remote := addrOf(conn.RemoteAddr()).Addr()
 	if !confirm && peer[5]&flagConfirm == 0 {
-		log("Peer connected from " + remote.String() + ".")
 		return nil
 	}
 	// Either side asked for --confirm, so both must confirm: a leaked
@@ -123,8 +121,7 @@ func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys 
 	code := confirmCode(ekm)
 	mine := byte(decisionNoTerm)
 	if prompt != nil {
-		log(fmt.Sprintf("Peer connected from %s. Code: %s", remote, code))
-		ok, err := prompt(remote, code)
+		ok, err := prompt(addrOf(conn.RemoteAddr()).Addr(), code)
 		if err != nil {
 			return err
 		}

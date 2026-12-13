@@ -22,6 +22,13 @@ import (
 	"github.com/enriqueesanchz/portal/internal/tunnel"
 )
 
+// sharesTerminal reports whether what we write to f may end up on the
+// terminal: f is one, or a pipe or socket to a program that may print it.
+func sharesTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err != nil || isTerminal(f) || fi.Mode()&(os.ModeNamedPipe|os.ModeSocket) != 0
+}
+
 // Exit codes.
 const (
 	exitOK          = 0
@@ -50,7 +57,8 @@ Flags:
       --dht LIST                   DHT bootstrap nodes, comma-separated (env PORTAL_DHT)
       --port N                     local UDP port (default: random)
       --punch-timeout DURATION     how long hole punching may take (default 20s)
-  -v, --verbose                    log what portal is doing
+  -q, --quiet                      print only the ticket and errors
+  -v, --verbose                    log protocol details
       --version                    print the version
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 ticket invalid/expired/used,
@@ -81,7 +89,7 @@ func (f *fifoFlag) Set(s string) error {
 type options struct {
 	expose, local    listFlag
 	confirm, verbose bool
-	version          bool
+	quiet, version   bool
 	fifo             fifoFlag
 	keylog           string
 	stun, dht        string
@@ -103,6 +111,8 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	}
 	fs.BoolVar(&o.verbose, "v", false, "")
 	fs.BoolVar(&o.verbose, "verbose", false, "")
+	fs.BoolVar(&o.quiet, "q", false, "")
+	fs.BoolVar(&o.quiet, "quiet", false, "")
 	fs.BoolVar(&o.confirm, "confirm", false, "")
 	fs.BoolVar(&o.version, "version", false, "")
 	fs.Var(&o.fifo, "fifo", "")
@@ -204,10 +214,9 @@ func exitCode(err error) int {
 	return exitError
 }
 
-func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Writer) error {
+func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Writer) (err error) {
 	var tk ticket.Ticket
 	if o.ticket != "" {
-		var err error
 		if tk, err = ticket.Parse(o.ticket); err != nil {
 			return err
 		}
@@ -225,8 +234,20 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 			}
 			return a
 		}}))
-	info := func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) }
-	topts.Log, topts.Warn = log, func(f string, a ...any) { info("portal: "+f, a...) }
+	// Spinners and colours only on a terminal, and not mixed with -v logs.
+	errTTY := false
+	if f, ok := stderr.(*os.File); ok {
+		errTTY = isTerminal(f) && enableANSI(f)
+	}
+	live := errTTY && !o.verbose
+	st := newStatus(stderr, live, live && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb", o.quiet)
+	defer func() {
+		if err != nil {
+			st.fail()
+		}
+		st.close()
+	}()
+	topts.Log, topts.Warn = log, func(f string, a ...any) { st.say("portal: "+f, a...) }
 
 	// First signal: stop sending and flush. Second signal: default action.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -242,8 +263,8 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	}
 	defer store.Close()
 	cfg := connect.Config{
-		STUN: split(o.stun), Store: store, Log: log, Info: info,
-		Confirm: o.confirm, Prompt: terminalPrompt(), Port: o.port, PunchTimeout: o.punchTimeout,
+		STUN: split(o.stun), Store: store, Log: log, Progress: progress(st),
+		Confirm: o.confirm, Prompt: confirmPrompt(st, terminalPrompt()), Port: o.port, PunchTimeout: o.punchTimeout,
 	}
 	if o.keylog != "" {
 		f, err := os.OpenFile(o.keylog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -265,13 +286,26 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		defer os.Remove(path)
 		defer f.Close()
 		topts.Input = drainOnCancel(ctx, f)
-		cfg.OnTicket = func(t ticket.Ticket) { info("%s\nfifo: %s", t, path) }
+		cfg.OnTicket = func(t ticket.Ticket) { showTicket(st, t, path) }
 	} else if !inTTY || !haveFIFO {
 		topts.Input = drainOnCancel(ctx, pollable(stdin))
 	}
 	if cfg.OnTicket == nil {
-		cfg.OnTicket = func(t ticket.Ticket) { info("%s", t) }
+		cfg.OnTicket = func(t ticket.Ticket) { showTicket(st, t, "") }
 	}
+	m := &meter{wire: topts.Persistent}
+	if topts.Input != nil {
+		topts.Input = countReader{topts.Input, &m.up}
+	}
+	// Received data may reach this terminal, directly or through a pipe
+	// (portal T | cat). The live line is redrawn in place and would garble
+	// it, so it goes away just before the first byte is written, as it
+	// does at the end, when the summary replaces it.
+	out := &countWriter{w: topts.Output, n: &m.down}
+	if sharesTerminal(stdout) {
+		out.first = func() { st.show(nil) }
+	}
+	topts.Output = out
 
 	var sess *connect.Session
 	if o.ticket == "" {
@@ -283,5 +317,26 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		return err
 	}
 	defer sess.Close()
-	return tunnel.Run(ctx, sess.Conn, sess.Control, sess.Role == ticket.Host, topts)
+
+	for _, t := range topts.Expose {
+		st.note("Exposing %s to the peer", t)
+	}
+	for _, f := range topts.Local {
+		st.note("Forwarding %s to %s on the peer", f.Listen, f.Target)
+	}
+	m.start, m.conn = time.Now(), sess.Conn
+	if m.down.Load() == 0 {
+		st.show(m.liveLine(st))
+	}
+	err = tunnel.Run(ctx, sess.Conn, sess.Control, sess.Role == ticket.Host, topts)
+	st.show(nil)
+	if err == nil && !topts.Persistent {
+		// Start below unterminated output. Through a pipe the other
+		// program prints after us anyway, so only when we print it ourselves.
+		if outTTY && !out.endsLine() {
+			st.say("")
+		}
+		st.done(m.summary())
+	}
+	return err
 }

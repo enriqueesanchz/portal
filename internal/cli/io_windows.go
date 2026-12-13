@@ -14,6 +14,17 @@ import (
 // >>, which is the point of --fifo.
 const haveFIFO = false
 
+// enableANSI turns on escape sequences for a Windows console, which handles
+// them only when asked (Windows 10 and later).
+func enableANSI(f *os.File) bool {
+	var mode uint32
+	h := windows.Handle(f.Fd())
+	if windows.GetConsoleMode(h, &mode) != nil {
+		return false
+	}
+	return windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == nil
+}
+
 func isTerminal(f *os.File) bool {
 	var mode uint32
 	return windows.GetConsoleMode(windows.Handle(f.Fd()), &mode) == nil
