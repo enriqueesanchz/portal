@@ -75,9 +75,17 @@ has no dependencies, and does two things generic libraries don't:
   moved. The burned marker reuses the cached tokens too.
 * **Bounded lookups.** Many public nodes never answer: about two thirds of
   those a lookup contacts, measured on the public DHT. Lookups run 8
-  queries in parallel with a 1 s timeout and a total budget of 8 s, after
-  which the closest nodes found so far are used. A full lookup takes 6–8 s,
-  mostly waiting on silent nodes.
+  queries in parallel with a 1 s timeout and a total budget of 8 s. A query
+  still unanswered after 400 ms gives up its slot (and its place among the
+  closest nodes) to the next one, but its answer still counts if it comes
+  later. Holding a slot for every silent node made a full lookup take
+  6–8 s. Now it takes 3–5 s.
+* **`Put` stores early.** After 1.5 s, the lookup is already near the
+  target and spends the rest confirming the k closest. A `Put` stores on
+  the closest nodes found by then, and stores again on the confirmed set at
+  the end. A getter walks towards the same target and finds the early copy,
+  so a joiner started right after the ticket appears connects in 2–5 s
+  instead of waiting for the whole publish.
 * **`Get` returns the first valid item.** It doesn't wait for every close
   node to answer, which would mean waiting out those timeouts. The first
   copy shows up within ~1 s, while the full lookup takes 6–8 s. The copy may

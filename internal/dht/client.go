@@ -31,6 +31,14 @@ const (
 	k            = 8 // replication: items live on the k closest nodes
 	alpha        = 8 // parallel queries per lookup
 	queryTimeout = time.Second
+	// A query unanswered after slowAfter gives its slot to another one but
+	// may still answer until queryTimeout. About two thirds of public nodes
+	// never answer, and holding a slot for each for a full second made
+	// lookups take 6-8 s.
+	slowAfter = 400 * time.Millisecond
+	// earlyStore is when Put first stores on the closest nodes found so far.
+	// The lookup is near the target by then and spends the rest confirming.
+	earlyStore   = 1500 * time.Millisecond
 	lookupBudget = 8 * time.Second // then use the closest nodes found so far
 	maxContacts  = 256
 	refreshEvery = 5 // full lookup every n-th Get of the same target
@@ -89,15 +97,40 @@ func (c *Client) Put(ctx context.Context, priv ed25519.PrivateKey, value []byte,
 	if len(cached) > 0 && c.store(ctx, cached, pub, sig, value, seq) > 0 {
 		return nil
 	}
-	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), false)
-	if err != nil {
+	// A getter walks towards the same target, so a copy on the closest
+	// nodes found after earlyStore is usually found long before the lookup
+	// has confirmed the k closest. Those get a copy at the end anyway.
+	var early sync.WaitGroup
+	var mu sync.Mutex
+	storedOn := map[netip.AddrPort]bool{}
+	stored := 0
+	storeOn := func(nodes []answer) {
+		mu.Lock()
+		nodes = slices.DeleteFunc(slices.Clone(nodes), func(a answer) bool { return storedOn[a.addr] })
+		for _, a := range nodes {
+			storedOn[a.addr] = true
+		}
+		mu.Unlock()
+		n := c.store(ctx, nodes, pub, sig, value, seq)
+		mu.Lock()
+		stored += n
+		mu.Unlock()
+	}
+	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{
+		early: func(nodes []answer) { early.Go(func() { storeOn(nodes) }) },
+	})
+	if err == nil {
+		storeOn(nodes)
+		c.remember(target, nodes)
+	}
+	early.Wait()
+	switch {
+	case stored > 0:
+		return nil
+	case err != nil:
 		return err
 	}
-	if stored := c.store(ctx, nodes, pub, sig, value, seq); stored == 0 {
-		return fmt.Errorf("dht: no node stored the item (of %d asked)", len(nodes))
-	}
-	c.remember(target, nodes)
-	return nil
+	return fmt.Errorf("dht: no node stored the item (of %d asked)", len(storedOn))
 }
 
 func (c *Client) store(ctx context.Context, nodes []answer, pub ed25519.PublicKey, sig, value []byte, seq int64) int {
@@ -127,7 +160,7 @@ func (c *Client) store(ctx context.Context, nodes []answer, pub ed25519.PublicKe
 // needs one round trip instead of a multi-second lookup.
 func (c *Client) Prepare(ctx context.Context, pub ed25519.PublicKey) error {
 	target := targetOf(pub)
-	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), false)
+	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{})
 	if err != nil {
 		return err
 	}
@@ -148,9 +181,9 @@ func (c *Client) Get(ctx context.Context, pub ed25519.PublicKey) (value []byte, 
 	full := c.gets[target]%refreshEvery == 1 || len(c.closest[target]) == 0
 	c.mu.Unlock()
 
-	nodes, item, err := c.lookup(ctx, target, pub, c.seeds(target, full), true)
+	nodes, item, err := c.lookup(ctx, target, pub, c.seeds(target, full), lookupOpts{firstItem: true})
 	if err != nil && !full {
-		nodes, item, err = c.lookup(ctx, target, pub, c.seeds(target, true), true)
+		nodes, item, err = c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{firstItem: true})
 	}
 	if err != nil {
 		return nil, 0, false, err
@@ -217,16 +250,25 @@ type answer struct {
 
 type lookupEntry struct {
 	contact
-	state int // 0 new, 1 in flight, 2 answered, 3 failed
+	state int  // 0 new, 1 in flight, 2 answered, 3 failed
+	slow  bool // in flight past slowAfter, no longer holding a slot
 	token string
 }
 
+type lookupOpts struct {
+	firstItem bool           // stop at the first valid item
+	early     func([]answer) // called once, after earlyStore, with the closest so far
+}
+
 // lookup walks towards target and returns the k closest nodes that answered
-// (with their write tokens) and the newest valid item for pub, if any. With
-// firstItem it stops as soon as one valid item is found.
-func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKey, seeds lookupSeeds, firstItem bool) ([]answer, *item, error) {
+// (with their write tokens) and the newest valid item for pub, if any.
+func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKey, seeds lookupSeeds, opts lookupOpts) ([]answer, *item, error) {
 	budget, cancel := context.WithTimeout(ctx, lookupBudget)
 	defer cancel()
+	var earlyTimer <-chan time.Time
+	if opts.early != nil {
+		earlyTimer = time.After(earlyStore)
+	}
 
 	type reply struct {
 		e    *lookupEntry
@@ -255,8 +297,9 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 	add(seeds.contacts)
 
 	replies := make(chan reply)
+	slow := make(chan *lookupEntry)
 	var best *item
-	inflight := 0
+	inflight := 0 // queries holding a slot: in flight and not slow
 	for {
 		// Query the k closest non-failed entries we haven't asked yet.
 		live := 0
@@ -264,7 +307,7 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 			if live >= k || inflight >= alpha {
 				break
 			}
-			if e.state == 3 {
+			if e.state == 3 || e.slow { // likely dead: ask the next one instead
 				continue
 			}
 			live++
@@ -276,6 +319,13 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 			go func() {
 				qctx, qcancel := context.WithTimeout(budget, queryTimeout)
 				defer qcancel()
+				t := time.AfterFunc(slowAfter, func() {
+					select {
+					case slow <- e:
+					case <-qctx.Done():
+					}
+				})
+				defer t.Stop()
 				resp, err := c.rpc.query(qctx, e.addr, "get", bencode.Dict{"id": string(c.id[:]), "target": string(target[:])})
 				select {
 				case replies <- reply{e, resp, err}:
@@ -283,12 +333,23 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 				}
 			}()
 		}
-		if inflight == 0 || budget.Err() != nil || firstItem && best != nil {
+		// Slow queries don't hold the lookup open: a node that is merely slow
+		// still counts if it answers while others are in flight.
+		if inflight == 0 || budget.Err() != nil || opts.firstItem && best != nil {
 			break
 		}
 		select {
+		case e := <-slow:
+			if e.state == 1 && !e.slow {
+				e.slow = true
+				inflight--
+			}
+		case <-earlyTimer:
+			opts.early(answered(entries))
 		case r := <-replies:
-			inflight--
+			if !r.e.slow {
+				inflight--
+			}
 			if r.err != nil {
 				r.e.state = 3
 				continue
@@ -314,16 +375,22 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 		}
 	}
 
+	out := answered(entries)
+	if len(out) == 0 {
+		return nil, nil, ErrNoNodes
+	}
+	return out, best, nil
+}
+
+// answered returns the k closest entries that answered, closest first.
+func answered(entries []*lookupEntry) []answer {
 	var out []answer
 	for _, e := range entries {
 		if e.state == 2 && len(out) < k {
 			out = append(out, answer{e.contact, e.token})
 		}
 	}
-	if len(out) == 0 {
-		return nil, nil, ErrNoNodes
-	}
-	return out, best, nil
+	return out
 }
 
 // verifiedItem extracts the item from a get response if its signature is
