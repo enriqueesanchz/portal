@@ -73,9 +73,32 @@ has no dependencies, and does two things generic libraries don't:
   k closest nodes and their write tokens, and later `Get`s ask only those
   (k packets, ~0.3 s). Every fifth poll does a full walk in case the set
   moved. The burned marker reuses the cached tokens too.
-* **Bounded lookups.** Many public nodes never answer. Lookups run 8 queries
-  in parallel with a 1 s timeout and a total budget of 8 s, after which the
-  closest nodes found so far are used.
+* **Bounded lookups.** Many public nodes never answer: about two thirds of
+  those a lookup contacts, measured on the public DHT. Lookups run 8
+  queries in parallel with a 1 s timeout and a total budget of 8 s, after
+  which the closest nodes found so far are used. A full lookup takes 6–8 s,
+  mostly waiting on silent nodes.
+* **`Get` returns the first valid item.** It doesn't wait for every close
+  node to answer, which would mean waiting out those timeouts. The first
+  copy shows up within ~1 s, while the full lookup takes 6–8 s. The copy may
+  be stale, and the only update that matters is the burned marker. The host
+  enforces burning itself, by answering probes with `burned`, so a joiner
+  holding a stale record still gets "ticket already used".
+* **`Prepare` before `Put`.** Finding where an item goes is the slow part of
+  a `Put` and doesn't need the value. The joiner starts it for its own slot
+  at launch, alongside the host lookup and STUN, so publishing later takes
+  one round trip.
+
+Nothing waits on the DHT that doesn't have to. The host prints the ticket
+before publishing its record: the joiner polls for up to 45 s, and passing a
+ticket on takes longer than publishing. The joiner probes while its own
+record is being published. The host needs that record only when its NAT
+must send first, and the connection usually comes before it lands. The
+`--punch-timeout` window still counts from when that record is published,
+so a host that needs it gets the full window.
+Measured on the public DHT, the ticket appears in ~0.1 s, and a joiner
+connects in ~1 s once the host's record is up. Both used to take 5–9 s and
+12–17 s.
 
 `dht.Node` is a minimal storing node. It exists for the e2e tests and for
 private deployments (`--dht`), not to join the public DHT.
@@ -126,8 +149,8 @@ address: it works both ways.
 ### Feasibility
 
 When both sides are symmetric, no candidate can work without a relay.
-`punch.Feasible` rejects that immediately, on both sides (the joiner
-publishes its record first so the host learns why).
+`punch.Feasible` rejects that immediately, on both sides (the joiner still
+publishes its record before giving up, so the host learns why).
 
 A random symmetric NAT facing a port-restricted cone is *not* rejected up
 front, because we can't measure filtering. It fails after `--punch-timeout`:

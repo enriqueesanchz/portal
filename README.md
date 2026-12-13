@@ -79,11 +79,11 @@ while a step runs and a live rate during the transfer:
 ```
 $ portal < video.mkv
 ✓ Public address 198.51.100.4:41234 · cone NAT
-✓ Published to the DHT  6.1s
 
 TICKET
 On the other side, run: portal TICKET · valid 15 min, one use
 
+✓ Published to the DHT  6.1s
 ✓ Peer found · behind a symmetric NAT  12.4s
 ✓ Direct path to 203.0.113.7:50123
 ✓ Peer connected from 203.0.113.7 · rtt 23 ms · post-quantum encrypted

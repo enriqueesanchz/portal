@@ -125,6 +125,21 @@ type Exchange struct {
 }
 
 // NewExchange binds a store to a ticket's keys.
+// Preparer is implemented by stores that can do the slow part of a Put,
+// finding where the value goes, before the value is known.
+type Preparer interface {
+	Prepare(ctx context.Context, pub ed25519.PublicKey) error
+}
+
+// Prepare readies role's slot for a fast Publish, if the store supports it.
+func (e *Exchange) Prepare(ctx context.Context, role ticket.Role) error {
+	p, ok := e.store.(Preparer)
+	if !ok {
+		return nil
+	}
+	return p.Prepare(ctx, e.keys.Slot(role).Public().(ed25519.PublicKey))
+}
+
 func NewExchange(store Store, keys ticket.Keys) *Exchange {
 	block, _ := aes.NewCipher(keys.Record[:])
 	aead, _ := cipher.NewGCM(block)

@@ -144,18 +144,27 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	created := time.Now()
 	ex := rendezvous.NewExchange(cfg.Store, keys)
 	self := sock.LocalPeer(nat)
-	cfg.Progress(Event{Step: StepPublish})
-	if err := ex.Publish(ctx, ticket.Host, rendezvous.Record{Created: created, Peer: self}); err != nil {
-		return nil, fmt.Errorf("publishing to the DHT: %w", err)
-	}
-	cfg.Progress(Event{Step: StepPublish, Done: true})
+	ctx, cancel := context.WithDeadline(ctx, created.Add(ticket.Lifetime))
+	defer cancel()
+
+	// The ticket doesn't depend on the DHT, so it is shown before the record
+	// is published: passing it on takes the user longer than publishing,
+	// and the joiner keeps polling until the record shows up.
 	if cfg.OnTicket != nil {
 		cfg.OnTicket(t)
 	}
+	failed := make(chan error, 2)
+	cfg.Progress(Event{Step: StepPublish})
 	cfg.Progress(Event{Step: StepWait, Expires: created.Add(ticket.Lifetime)})
-
-	ctx, cancel := context.WithDeadline(ctx, created.Add(ticket.Lifetime))
-	defer cancel()
+	go func() {
+		if err := ex.Publish(ctx, ticket.Host, rendezvous.Record{Created: created, Peer: self}); err != nil {
+			if ctx.Err() == nil {
+				failed <- fmt.Errorf("publishing to the DHT: %w", err)
+			}
+			return
+		}
+		cfg.Progress(Event{Step: StepPublish, Done: true})
+	}()
 	prober := punch.NewProber(sock, keys, ticket.Host, cfg.Log)
 	go prober.Run(ctx)
 
@@ -189,7 +198,6 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	}
 	defer ln.Close() // established connections survive; later attempts are refused
 
-	failed := make(chan error, 1)
 	go func() {
 		rec, err := ex.Await(ctx, ticket.Join, time.Second)
 		if err != nil {
@@ -257,6 +265,19 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	cfg.defaults()
 	keys := t.Keys()
 	ex := rendezvous.NewExchange(cfg.Store, keys)
+	// Our own record is only needed by the host, and only to punch through
+	// its NAT; the connection usually comes first. So it is published while
+	// we probe, and the slow part, finding where it goes in the DHT, starts
+	// right away. Both stop once Join returns.
+	jctx, jcancel := context.WithCancel(ctx)
+	defer jcancel()
+	prepared := make(chan struct{})
+	go func() {
+		defer close(prepared)
+		if err := ex.Prepare(jctx, ticket.Join); err != nil {
+			cfg.Log.Debug("preparing our record", "err", err)
+		}
+	}()
 	// Look the host up while STUN runs: both take a while.
 	var host rendezvous.Record
 	var hostErr error
@@ -294,35 +315,52 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	cfg.Log.Debug("host record", "nat", host.Peer.NAT.Kind, "addrs", host.Peer.Addrs)
 	cfg.Progress(Event{Step: StepLookup, Done: true, PeerNAT: host.Peer.NAT.Kind})
 
-	// Publish even when punching is hopeless, so the host learns why.
 	cfg.Progress(Event{Step: StepAnswer})
-	if err := ex.Publish(ctx, ticket.Join, rendezvous.Record{Created: host.Created, Peer: sock.LocalPeer(nat)}); err != nil {
-		return nil, fmt.Errorf("publishing to the DHT: %w", err)
-	}
-	cfg.Progress(Event{Step: StepAnswer, Done: true})
+	answered := make(chan error, 1)
+	go func() {
+		<-prepared
+		err := ex.Publish(jctx, ticket.Join, rendezvous.Record{Created: host.Created, Peer: sock.LocalPeer(nat)})
+		if err == nil {
+			cfg.Progress(Event{Step: StepAnswer, Done: true})
+		}
+		answered <- err
+	}()
 	if err := punch.Feasible(nat.Kind, host.Peer.NAT.Kind); err != nil {
+		<-answered // publish anyway, so the host learns why
 		return nil, err
 	}
 
 	cfg.Progress(Event{Step: StepPunch})
 	prober := punch.NewProber(sock, keys, ticket.Join, cfg.Log)
 	prober.AddPeer(host.Peer)
-	pctx, pcancel := context.WithTimeout(ctx, cfg.PunchTimeout)
+	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()
 	go prober.Run(pctx)
+	// The punch timeout counts from when our record is published, not from
+	// the first probe: a host whose NAT must send first can't reach us
+	// before then, and publishing may take seconds.
 	var addr netip.AddrPort
-	select {
-	case ev := <-prober.Events():
-		if ev.Burned {
-			return nil, ErrBurned
-		}
-		addr = ev.Addr
-	case <-pctx.Done():
-		if ctx.Err() != nil {
+	var expired <-chan time.Time
+	var pubErr error
+	published := answered // nil once received, so it isn't selected again
+	for !addr.IsValid() {
+		select {
+		case ev := <-prober.Events():
+			if ev.Burned {
+				return nil, ErrBurned
+			}
+			addr = ev.Addr
+		case pubErr = <-published:
+			published, expired = nil, time.After(cfg.PunchTimeout)
+		case <-expired:
+			if pubErr != nil { // the host may have needed our record
+				return nil, fmt.Errorf("publishing to the DHT: %w", pubErr)
+			}
+			return nil, fmt.Errorf("%w: no candidate answered within %s (our NAT: %s, peer's: %s)",
+				punch.ErrNoPath, cfg.PunchTimeout, nat.Kind, host.Peer.NAT.Kind)
+		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("%w: no candidate answered within %s (our NAT: %s, peer's: %s)",
-			punch.ErrNoPath, cfg.PunchTimeout, nat.Kind, host.Peer.NAT.Kind)
 	}
 	prober.Stop()
 	cfg.Log.Debug("path validated", "addr", addr)

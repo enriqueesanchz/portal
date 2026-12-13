@@ -89,7 +89,7 @@ func (c *Client) Put(ctx context.Context, priv ed25519.PrivateKey, value []byte,
 	if len(cached) > 0 && c.store(ctx, cached, pub, sig, value, seq) > 0 {
 		return nil
 	}
-	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true))
+	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), false)
 	if err != nil {
 		return err
 	}
@@ -123,8 +123,23 @@ func (c *Client) store(ctx context.Context, nodes []answer, pub ed25519.PublicKe
 	return stored
 }
 
-// Get returns the value with the highest seq stored under pub. Repeated Gets
-// of the same key (polling) ask the nodes found last time instead of walking
+// Prepare finds the nodes that will store pub's item, so that a later Put
+// needs one round trip instead of a multi-second lookup.
+func (c *Client) Prepare(ctx context.Context, pub ed25519.PublicKey) error {
+	target := targetOf(pub)
+	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), false)
+	if err != nil {
+		return err
+	}
+	c.remember(target, nodes)
+	return nil
+}
+
+// Get returns a value stored under pub: the first valid one found, not
+// necessarily the one with the highest seq. Waiting for every close node
+// to answer or time out costs seconds, while the first copy usually turns
+// up within one; callers must tolerate a stale value. Repeated Gets of a
+// missing key (polling) ask the nodes found last time instead of walking
 // the DHT again, which turns a ~100-packet lookup into k packets.
 func (c *Client) Get(ctx context.Context, pub ed25519.PublicKey) (value []byte, seq int64, found bool, err error) {
 	target := targetOf(pub)
@@ -133,14 +148,14 @@ func (c *Client) Get(ctx context.Context, pub ed25519.PublicKey) (value []byte, 
 	full := c.gets[target]%refreshEvery == 1 || len(c.closest[target]) == 0
 	c.mu.Unlock()
 
-	nodes, item, err := c.lookup(ctx, target, pub, c.seeds(target, full))
+	nodes, item, err := c.lookup(ctx, target, pub, c.seeds(target, full), true)
 	if err != nil && !full {
-		nodes, item, err = c.lookup(ctx, target, pub, c.seeds(target, true))
+		nodes, item, err = c.lookup(ctx, target, pub, c.seeds(target, true), true)
 	}
 	if err != nil {
 		return nil, 0, false, err
 	}
-	if full {
+	if full && item == nil { // a lookup cut short by an item found fewer nodes
 		c.remember(target, nodes)
 	}
 	if item == nil {
@@ -207,8 +222,9 @@ type lookupEntry struct {
 }
 
 // lookup walks towards target and returns the k closest nodes that answered
-// (with their write tokens) and the newest valid item for pub, if any.
-func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKey, seeds lookupSeeds) ([]answer, *item, error) {
+// (with their write tokens) and the newest valid item for pub, if any. With
+// firstItem it stops as soon as one valid item is found.
+func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKey, seeds lookupSeeds, firstItem bool) ([]answer, *item, error) {
 	budget, cancel := context.WithTimeout(ctx, lookupBudget)
 	defer cancel()
 
@@ -267,7 +283,7 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 				}
 			}()
 		}
-		if inflight == 0 || budget.Err() != nil {
+		if inflight == 0 || budget.Err() != nil || firstItem && best != nil {
 			break
 		}
 		select {
