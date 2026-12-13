@@ -2,7 +2,7 @@
 # End-to-end scenarios in isolated containers (see compose.yaml).
 #   run.sh [SECTION...]  matrix (all NAT pairs), networks (open, LAN,
 #                        blocked UDP), features (forwarding, ticket reuse)
-#   run.sh perf          throughput through NATs, with and without latency
+#   run.sh perf          throughput of portal and plain TCP, with latency/loss
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")"
@@ -145,39 +145,66 @@ tcp_forward() {
 	sh_in peer_a 'pkill portal; pkill nc; true'
 }
 
-# perf NAME HOST JOIN BYTES: one-way throughput, timed from the first byte.
-perf_run() {
-	local name=$1 h=$2 j=$3 bytes=$4 ticket res
-	sh_in "$h" ': > /tmp/in'
+# Both senders below time from the first byte and print "BYTES MS".
+MEASURE='{ head -c 1 > /dev/null; s=$(date +%s%N); n=$(wc -c); e=$(date +%s%N); echo $n $(( (e - s) / 1000000 )); }'
+
+# portal_send HOST JOIN BYTES: HOST pipes zeros to JOIN through portal.
+portal_send() {
+	local h=$1 j=$2 bytes=$3 ticket
 	sh_in "$h" 'pkill portal; rm -f /tmp/rc /tmp/err; true'
 	dc exec -d "$h" sh -c "head -c $bytes /dev/zero | $PORTAL 2> /tmp/err > /dev/null; echo \$? > /tmp/rc"
 	for _ in $(seq 1 100); do
 		ticket=$(sh_in "$h" 'grep -oE "^[a-z2-7]{56}$" /tmp/err' 2>/dev/null) && break
 		sleep 0.1
 	done
-	res=$(sh_in "$j" "$PORTAL $ticket < /dev/null 2>/dev/null |
-		{ head -c 1 > /dev/null; s=\$(date +%s%N); n=\$(wc -c); e=\$(date +%s%N); echo \$n \$(( (e - s) / 1000000 )); }")
-	read -r n ms <<<"$res"
-	printf '  %-48s %6d MB in %6d ms = %7.1f MB/s\n' "$name" $((n / 1000000)) "$ms" "$(echo "$n $ms" | awk '{print $1 / ($2 / 1000) / 1e6}')"
+	sh_in "$j" "$PORTAL $ticket < /dev/null 2>/dev/null | $MEASURE"
 	wait_rc "$h" >/dev/null
 }
 
-perf() {
-	echo "Throughput (one way, timed from the first byte):"
-	setup full-cone port-restricted
-	perf_run "open <-> open (no NAT)" pub_a pub_b 1000000000
-	perf_run "full-cone <-> port-restricted" peer_a peer_b 1000000000
-	netem delay 25ms limit 100000
-	perf_run "full-cone <-> port-restricted, 50 ms RTT" peer_a peer_b 1000000000
-	netem delay 25ms loss 0.5% limit 100000
-	perf_run "... 50 ms RTT and 0.5% loss each way" peer_a peer_b 50000000
+# tcp_send HOST JOIN BYTES: the same over plain TCP (kernel, CUBIC, default
+# buffers, no encryption) as a reference. JOIN connects out, so HOST must be
+# reachable: one of the pub_* hosts.
+tcp_send() {
+	local h=$1 j=$2 bytes=$3
+	sh_in "$h" 'pkill nc; true'
+	dc exec -d "$h" sh -c "head -c $bytes /dev/zero | nc -N -l -p 9000"
+	for _ in $(seq 1 50); do sh_in "$h" 'netstat -ltn | grep -q :9000' && break; sleep 0.1; done
+	sh_in "$j" "nc -d $(addr "$h") 9000 | $MEASURE"
 }
 
-netem() { # netem ARGS: shape both routers' internet side
-	for r in nat_a nat_b; do
-		sh_in $r "tc qdisc replace dev \$(ip -o -4 addr | awk '/203\.0\.113/ {print \$2}') root netem $*"
-	done
+addr() { sh_in "$1" "ip -o -4 addr | awk '/203\.0\.113/ {sub(/\/.*/, \"\", \$4); print \$4}'"; }
+
+rate() { awk -v n="$1" -v ms="$2" 'BEGIN { printf "%8.1f MB/s", n / (ms / 1000) / 1e6 }'; }
+
+# compare NAME HOST JOIN BYTES: one row with both transports.
+compare() {
+	local tcp portal
+	read -r tn tms <<<"$(tcp_send "$2" "$3" "$4")"
+	read -r pn pms <<<"$(portal_send "$2" "$3" "$4")"
+	[ "$((tn + 1))" = "$4" ] && tcp=$(rate "$tn" "$tms") || tcp="   failed   "
+	[ "$((pn + 1))" = "$4" ] && portal=$(rate "$pn" "$pms") || portal="   failed"
+	printf '  %-34s %s  %s\n' "$1" "$tcp" "$portal"
 }
+
+perf() {
+	echo "Throughput, one way, timed from the first byte:"
+	printf '  %-34s %13s  %13s\n' "" "plain TCP" "portal"
+	setup full-cone port-restricted
+	compare "direct (no NAT)" pub_a pub_b 1000000000
+	compare "through a NAT" pub_a peer_b 1000000000
+	netem delay 10ms loss 0.01% limit 100000
+	compare "20 ms RTT, 0.01% loss" pub_a peer_b 500000000
+	netem delay 25ms limit 100000
+	compare "50 ms RTT" pub_a peer_b 1000000000
+	netem delay 25ms loss 0.5% limit 100000
+	compare "50 ms RTT, 0.5% loss" pub_a peer_b 50000000
+	netem_off
+}
+
+# netem ARGS: shape every interface of nat_b, so each direction between the
+# internet and peer_b is shaped exactly once (netem acts on egress only).
+netem() { sh_in nat_b "for d in \$(ls /sys/class/net | grep -v lo); do tc qdisc replace dev \$d root netem $*; done"; }
+netem_off() { sh_in nat_b "for d in \$(ls /sys/class/net | grep -v lo); do tc qdisc del dev \$d root 2>/dev/null; done; true"; }
 
 dc build -q || exit 1
 for section in "${@:-matrix networks features}"; do

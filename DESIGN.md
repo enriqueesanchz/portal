@@ -241,6 +241,8 @@ at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
 
   The suite runs the full ordered 5×5 matrix (roles matter for prediction),
   open↔open, open↔symmetric, two peers on one LAN, blocked UDP, TCP
-  forwarding, and reuse of a burned ticket. `make perf` measures 1 GB
-  transfers through the NATs, with and without netem latency and loss.
+  forwarding, and reuse of a burned ticket. `make perf` puts portal next
+  to plain TCP (kernel CUBIC, default buffers, no encryption) on the same
+  paths, with netem latency and loss on the NAT router, so results are read
+  as a ratio on whatever machine runs them.
 * `go test -tags realdht ./internal/dht` exercises the public DHT.

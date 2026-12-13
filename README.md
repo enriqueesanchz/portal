@@ -208,7 +208,7 @@ make build    # ./portal (cross: make build GOOS=android GOARCH=arm64)
 make test     # unit and integration tests
 make bench    # in-process throughput benchmark
 make e2e      # real binaries across emulated NATs (docker compose)
-make perf     # 1 GB transfers through NATs, with and without latency/loss
+make perf     # portal vs plain TCP, with emulated latency and loss
 ```
 
 Design decisions are documented in [DESIGN.md](DESIGN.md).
