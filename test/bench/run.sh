@@ -51,6 +51,7 @@ XENV=()
 BASE_XENV=("${XENV[@]}")
 dx() { docker compose exec "${XENV[@]}" "$@"; }
 sh_in() { dx -T "$1" sh -c "$2"; }
+hb() { docker exec "hb_$1" sh -c "$2"; } # hb SVC CMD: in SVC's hyperbeam sidecar
 want() { [ -z "$TOOLS" ] || [[ " $TOOLS " == *" $1 "* ]]; }
 now() { date +%s.%N; }
 results=out/results.tsv
@@ -69,6 +70,22 @@ setup() {
 	for s in peer_a peer_b pub_a pub_b; do
 		sh_in $s 'ip neigh flush all; test -f /data/r64 || head -c 67108864 /dev/urandom > /data/r64'
 	done
+	want hyperbeam && hb_up
+}
+
+# hyperbeam runs in glibc sidecars (see hyperbeam/Dockerfile) that share the
+# nodes' network namespaces, so they see the same NATs and netem; its DHT
+# runs next to portal's, in infra.
+hb_up() {
+	local s
+	docker image inspect portal-bench-hb >/dev/null 2>&1 || docker build -q -t portal-bench-hb hyperbeam >/dev/null
+	for s in infra pub_a pub_b peer_a peer_b; do
+		docker rm -f hb_$s >/dev/null 2>&1
+		docker run -d --name hb_$s --network container:portal-bench-$s-1 --tmpfs /data:size=1300m \
+			-e HYPERBEAM_BOOTSTRAP=203.0.113.10:49737 portal-bench-hb sleep infinity >/dev/null
+	done
+	docker exec -d hb_infra node /hyperdht.js 203.0.113.10 4
+	sleep 2
 }
 
 shape() { # shape SVC NETEM...: netem on every interface of SVC (none: clear)
@@ -104,9 +121,10 @@ clean() { # kill every tool on both sides, empty the receive dir
 	local s
 	for s in "$A" "$B"; do
 		# Wait until they are gone: a new iperf3 server can't bind otherwise.
-		sh_in "$s" 'p="[p]ortal|[t]ailcat|[c]roc|[w]ormhole|[d]umbpipe|[s]endme|[i]perf3|[s]ocat|[r]x.py"
+		sh_in "$s" 'p="[p]ortal|[t]ailcat|[c]roc|[w]ormhole|[d]umbpipe|[s]endme|[q]ft [sr]|[i]perf3|[s]ocat|[r]x.py"
 			pkill -f "$p"; for i in $(seq 50); do pgrep -f "$p" >/dev/null || break; sleep 0.1; done
 			pkill -9 -f "$p"; mkdir -p /data/rx; find /data/rx -mindepth 1 -delete; true'
+		want hyperbeam && hb "$s" 'pkill -9 -f "[h]yperbeam|[s]leep [0-9]"; mkdir -p /data/rx; find /data/rx -mindepth 1 -delete; true'
 	done
 }
 
@@ -172,7 +190,7 @@ pipe_once() {
 # connect.
 
 file_once() { # file_once TOOL KiB
-	local tool=$1 kib=$2 t0 t1 code ok
+	local tool=$1 kib=$2 t0 t1 code ok on=sh_in
 	clean
 	local f=f${kib}k
 	sh_in "$A" "find /data -maxdepth 1 -name 'f*' ! -name $f -delete
@@ -210,10 +228,27 @@ file_once() { # file_once TOOL KiB
 		code=$(wait_code "$B" 'tc[A-Za-z0-9_-]{20,}') || return
 		t0=$(now)
 		sh_in "$A" "timeout $TIMEOUT tailcat cp /data/$f $code: >/dev/null 2>&1" ;;
+	qft) # a helper next to the croc relay introduces the peers; the tag is the
+		# code. Its defaults (256-byte packets, 500 µs apart) cap it at 0.5 MB/s,
+		# so it gets full-size packets and no delay.
+		code=bench$RANDOM
+		dx -d "$A" sh -c "qft s /data/$f $code 203.0.113.13:4277 -r 1400 -d 0 > /dev/null 2>&1"
+		sleep 0.3
+		t0=$(now)
+		sh_in "$B" "timeout $TIMEOUT qft r /data/rx/$f $code 203.0.113.13:4277 -r 1400 >/dev/null 2>&1" ;;
+	hyperbeam) # in the sidecars; the receiver keeps its stdin open, or hyperbeam would close the pipe
+		on=hb
+		hb "$A" "find /data -maxdepth 1 -name 'f*' ! -name $f -delete
+			test -s /data/$f || head -c $((kib * 1024)) /dev/urandom > /data/$f
+			(hyperbeam < /data/$f > /dev/null 2> /tmp/lerr &)"
+		for _ in $(seq 1 300); do code=$(hb "$A" "grep -oE 'hyperbeam [a-z0-9]{40,}' /tmp/lerr | cut -d' ' -f2") && [ -n "$code" ] && break; sleep 0.1; done
+		[ -n "$code" ] || return
+		t0=$(now)
+		hb "$B" "(sleep $TIMEOUT | timeout $TIMEOUT hyperbeam $code > /data/rx/$f 2>/dev/null &)" ;;
 	esac
 	# Wait for the file to be complete on B (senders may exit first).
 	for _ in $(seq 1 600); do
-		ok=$(sh_in "$B" "find /data/rx -name 'f*' -size ${kib}k | head -1") && [ -n "$ok" ] && break
+		ok=$($on "$B" "find /data/rx -name 'f*' -size ${kib}k | head -1") && [ -n "$ok" ] && break
 		[ "$(awk -v a="$t0" -v b="$(now)" 'BEGIN {print (b - a > '"$TIMEOUT"')}')" = 1 ] && break
 		sleep 0.05
 	done
@@ -229,7 +264,7 @@ file_once() { # file_once TOOL KiB
 # run timed out, or "fail".
 files() { # files SECTION SCENARIO KiB
 	local sec=$1 s=$2 kib=$3 tool runs v
-	for tool in portal tailcat croc wormhole sendme dumbpipe; do
+	for tool in portal tailcat croc wormhole sendme dumbpipe qft hyperbeam; do
 		want $tool || continue
 		# dumbpipe only knows iroh's public relays, unreachable from here.
 		[ $tool = dumbpipe ] && [ "$A" != pub_a ] && { record $sec "$s" $tool seconds n/a; continue; }
@@ -367,7 +402,7 @@ def table(title, sec, metric, tools):
         if s in d[(sec, metric)]:
             print(f"| {s} | " + " | ".join(d[(sec, metric)][s].get(t, "") for t in tools) + " |")
     print()
-files = ["portal", "tailcat", "croc", "wormhole", "sendme", "dumbpipe"]
+files = ["portal", "tailcat", "croc", "wormhole", "sendme", "dumbpipe", "qft", "hyperbeam"]
 fwd = ["tcp", "portal", "tailcat", "dumbpipe"]
 table(f"Transfer: a {sys.argv[2]} MiB file, end to end, seconds (lower is better)", "transfer", "seconds", files)
 table("Connect: a 64 KiB file, end to end, seconds (lower is better)", "connect", "seconds", files)

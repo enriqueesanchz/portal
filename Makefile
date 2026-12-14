@@ -31,6 +31,7 @@ perf:
 compare-tools:
 	$(DEV) test/bench/tools.sh
 compare: compare-tools
+	docker build -q -f docker/Dockerfile --target bench -t portal-bench .
 	test/bench/run.sh
 down:
 	docker compose -f test/e2e/compose.yaml down -v --remove-orphans

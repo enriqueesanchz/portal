@@ -28,11 +28,12 @@ s.serve_forever()' >/dev/null 2>&1 &
 	;;
 iroh)
 	# Plain HTTP: iroh trusts only its built-in CAs, so a self-hosted relay
-	# can't have TLS, and without TLS it has no QUIC address discovery. iroh
-	# tools can relay through it but not hole punch: bench them direct only.
+	# can't have TLS, and without TLS it has no QUIC address discovery. Behind
+	# NATs iroh tools may then stay on the relay.
 	exec iroh-relay --dev
 	;;
 croc)
+	qft helper 4277 >/dev/null 2>&1 & # qft's rendezvous helper
 	exec croc relay --host "$ip"
 	;;
 wormhole)

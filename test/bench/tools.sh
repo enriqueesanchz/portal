@@ -36,6 +36,8 @@ fetch dbd52fdb8095a6a3219fa68775209bf7c98a8531c6b463aadff553f7319e19a7 \
 	$gh/schollz/croc/releases/download/v11.7.2/croc_v11.7.2_Linux-64bit.tar.gz croc
 fetch 4f55dc066924bdc234a4b300c7330df4fbd89d42ba180176b6335d4a3c19759b \
 	$gh/juanfont/headscale/releases/download/v0.29.8/headscale_0.29.8_linux_amd64 headscale
+fetch 2e8321225d551e09639d3f845ce2d1cff2862fb0dfc051148b1f9774f38ad6af \
+	$gh/pepa65/qft/releases/download/0.8.0/qft qft
 fetch 260dac5f494b7cac5f15afcf52231295e225d7d4200d3cee5af8ba53bc6ccf60 \
 	https://pkgs.tailscale.com/stable/tailscale_1.106.5_amd64.tgz \
 	tailscale_1.106.5_amd64/tailscale tailscale_1.106.5_amd64/tailscaled
