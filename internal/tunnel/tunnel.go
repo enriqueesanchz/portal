@@ -121,7 +121,9 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 				}
 				t.addLane(connCtx, l)
 				go t.acceptStripes(connCtx, l)
-				t.openStripe(connCtx, l)
+				// A lane that can't take a stream is dying; the lane
+				// watcher reports that.
+				_ = t.openStripe(connCtx, l)
 			case <-connCtx.Done():
 				return
 			}
@@ -305,7 +307,9 @@ func (t *tunnel) sendControl(typ byte, payload []byte) {
 	msg := binary.BigEndian.AppendUint16([]byte{typ}, uint16(len(payload)))
 	t.ctrlMu.Lock()
 	defer t.ctrlMu.Unlock()
-	t.ctrl.Write(append(msg, payload...))
+	// A failed write means the connection is gone, which the control
+	// reader reports.
+	_, _ = t.ctrl.Write(append(msg, payload...))
 }
 
 func (t *tunnel) readControl() {

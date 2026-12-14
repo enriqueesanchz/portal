@@ -54,7 +54,9 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 		prepared := make(chan struct{})
 		go func() {
 			defer close(prepared)
-			ex.Prepare(ctx, ticket.Host)
+			if err := ex.Prepare(ctx, ticket.Host); err != nil {
+				cfg.Log.Debug("preparing our record", "err", err) // Publish retries
+			}
 		}()
 		self := self()
 		cfg.Log.Debug("our candidates", "addrs", self.Addrs, "forwarded", self.Forwarded)
@@ -105,7 +107,9 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 		sess.pending.Go(func() {
 			bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer bcancel()
-			ex.Publish(bctx, ticket.Host, rendezvous.Record{Created: created, Burned: true, Peer: self()})
+			if err := ex.Publish(bctx, ticket.Host, rendezvous.Record{Created: created, Burned: true, Peer: self()}); err != nil {
+				cfg.Log.Debug("publishing the burned marker", "err", err)
+			}
 		})
 		return &base, nil
 	}

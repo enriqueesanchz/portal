@@ -6,7 +6,7 @@
 #   run.sh perf          throughput of portal and plain TCP, with latency/loss
 set -uo pipefail
 export LC_ALL=C
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 TYPES=(full-cone restricted-cone port-restricted symmetric symmetric-random)
 PORTAL="portal --punch-timeout=10s"
@@ -243,4 +243,8 @@ for section in "${@:-matrix networks features}"; do
 	for s in $section; do $s; done
 done
 dc down -t 1 >/dev/null 2>&1
-[ "$failures" = 0 ] && echo "all passed" || { echo "$failures failed"; exit 1; }
+if [ "$failures" != 0 ]; then
+	echo "$failures failed"
+	exit 1
+fi
+echo "all passed"

@@ -235,11 +235,18 @@ Everything runs in Docker; nothing is installed on the host.
 ```
 make build    # ./portal (cross: make build GOOS=android GOARCH=arm64)
 make test     # unit and integration tests
+make lint     # golangci-lint, shellcheck, go mod tidy
+make check    # lint and test: what CI runs besides e2e
 make bench    # in-process throughput benchmark
 make e2e      # real binaries across emulated NATs (docker compose)
 make perf     # portal vs plain TCP, with emulated latency and loss
 make compare  # portal vs similar tools (see BENCHMARK.md)
 ```
+
+Git hooks run with [prek](https://github.com/j178/prek): `prek install
+--hook-type pre-commit --hook-type pre-push` once, and commits get linted
+and pushes tested. CI (`.github/workflows/ci.yml`) runs the same make
+targets, plus cross-builds and the e2e suite.
 
 Design decisions are documented in [DESIGN.md](DESIGN.md), and benchmark
 results in [BENCHMARK.md](BENCHMARK.md).

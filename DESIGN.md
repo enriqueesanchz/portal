@@ -443,10 +443,19 @@ scenario disables offloads and GSO on both ends.
 
 ## Testing
 
+* **Static checks** (`make lint`): golangci-lint (`.golangci.yml`:
+  gofmt, vet, staticcheck, errcheck, errorlint and a few more), shellcheck
+  on the test scripts, and `go mod tidy -diff`. Errors that are ignored on
+  purpose are either fire-and-forget by nature (teardown, datagrams on a
+  lossy path), listed in the config, or written `_ =` with the reason.
+  prek runs the checks on commit and the tests on push
+  (`.pre-commit-config.yaml`); CI runs everything, e2e included, in the
+  same dev container.
 * **Unit tests** cover the parts that are easy to get subtly wrong: bencode
   edge cases, STUN XOR addressing, record encryption and slot binding, NAT
-  classification and port prediction, probe authentication (a stranger gets
-  no answer), and DHT put/get across nodes including stale sequence numbers
+  classification and port prediction, the traversal strategy for every
+  pair of NATs, the birthday attack over loopback, probe authentication (a
+  stranger gets no answer), and DHT put/get across nodes including stale sequence numbers
   and forged items.
 * **Integration tests** (`internal/tunnel`) run both sides in-process over
   loopback with real STUN, real QUIC and an in-memory store: data integrity
@@ -465,9 +474,10 @@ scenario disables offloads and GSO on both ends.
   | symmetric-random  | `snat … random`                 | conntrack                |
   | blocked           | —                               | drop UDP                 |
 
-  The suite runs the full ordered 5×5 matrix (roles matter for prediction),
-  open↔open, open↔symmetric, two peers on one LAN, blocked UDP, TCP
-  forwarding, and reuse of a burned ticket. `make perf` puts portal next
+  The suite runs the full ordered 5×5 matrix (roles matter for prediction
+  and for which side of the birthday attack each one plays), open↔open,
+  open↔symmetric, two peers on one LAN, blocked UDP, TCP forwarding, reuse
+  of a burned ticket, and routers that forward ports on request. `make perf` puts portal next
   to plain TCP (kernel CUBIC, default buffers, no encryption) on the same
   paths, with netem latency and loss on the NAT router, so results are read
   as a ratio on whatever machine runs them.

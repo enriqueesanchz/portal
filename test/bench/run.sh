@@ -10,7 +10,7 @@
 # leaves the machine. Results go to out/results.tsv and out/report.md.
 set -uo pipefail
 export LC_ALL=C
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 mkdir -p out
 
 REPS=${REPS:-3}

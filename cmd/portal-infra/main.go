@@ -31,7 +31,11 @@ func main() {
 	}
 	for _, a := range strings.Split(*stunAddrs, ",") {
 		if a = strings.TrimSpace(a); a != "" {
-			go stun.Serve(listen(a))
+			go func(c *net.UDPConn) {
+				if err := stun.Serve(c); err != nil {
+					log.Fatal(err)
+				}
+			}(listen(a))
 		}
 	}
 	if *dhtAddr != "" {

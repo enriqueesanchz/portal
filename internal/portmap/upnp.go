@@ -78,7 +78,11 @@ func discover(ctx context.Context, port uint16, log *slog.Logger) *upnp {
 			return nil
 		}
 		resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(buf[:n])), nil)
-		if err != nil || resp.StatusCode != http.StatusOK {
+		if err != nil {
+			continue
+		}
+		resp.Body.Close() // SSDP answers are headers only
+		if resp.StatusCode != http.StatusOK {
 			continue
 		}
 		loc := resp.Header.Get("Location")
@@ -213,7 +217,7 @@ func (u *upnp) call(ctx context.Context, action string, args ...string) (map[str
 	fmt.Fprintf(&body, `<u:%s xmlns:u="%s">`, action, u.service)
 	for i := 0; i+1 < len(args); i += 2 {
 		body.WriteString("<" + args[i] + ">")
-		xml.EscapeText(&body, []byte(args[i+1]))
+		_ = xml.EscapeText(&body, []byte(args[i+1])) // a strings.Builder doesn't fail
 		body.WriteString("</" + args[i] + ">")
 	}
 	fmt.Fprintf(&body, `</u:%s></s:Body></s:Envelope>`, action)

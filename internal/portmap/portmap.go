@@ -93,7 +93,7 @@ func Map(ctx context.Context, port uint16, log *slog.Logger) (*Mapping, error) {
 			continue
 		}
 		if win != nil { // two routers answered: keep one mapping
-			go r.m.remove(context.WithoutCancel(ctx))
+			go func() { _ = r.m.remove(context.WithoutCancel(ctx)) }() // best effort; the lease expires anyway
 			continue
 		}
 		win = &r
@@ -112,7 +112,7 @@ func Map(ctx context.Context, port uint16, log *slog.Logger) (*Mapping, error) {
 		win = &result{u, ext, granted, nil}
 	}
 	if !win.ext.Addr().Is4() || win.ext.Port() == 0 {
-		go win.m.remove(context.WithoutCancel(ctx))
+		go func() { _ = win.m.remove(context.WithoutCancel(ctx)) }() // best effort, as above
 		return nil, errors.New("portmap: router gave an invalid public address " + win.ext.String())
 	}
 	log.Debug("portmap: mapped", "via", win.m, "external", win.ext, "lease", win.granted)

@@ -50,7 +50,8 @@ func parseNodes(s string, loopback bool) []contact {
 	for ; len(s) >= compactLen; s = s[compactLen:] {
 		ip := netip.AddrFrom4([4]byte([]byte(s[20:24])))
 		port := binary.BigEndian.Uint16([]byte(s[24:26]))
-		if port == 0 || !ip.IsGlobalUnicast() && !(loopback && ip.IsLoopback()) {
+		usable := ip.IsGlobalUnicast() || loopback && ip.IsLoopback()
+		if port == 0 || !usable {
 			continue
 		}
 		out = append(out, contact{id: nodeID([]byte(s[:20])), addr: netip.AddrPortFrom(ip, port), known: true})
@@ -146,7 +147,7 @@ func (r *rpc) serve(from netip.AddrPort, tid string, msg bencode.Dict) {
 	ro, _ := msg["ro"].(int64)
 	resp, err := r.handle(from, method, args, ro == 1)
 	reply := bencode.Dict{"t": tid, "y": "r", "r": resp}
-	if re, ok := err.(*remoteError); ok {
+	if re := (*remoteError)(nil); errors.As(err, &re) {
 		reply = bencode.Dict{"t": tid, "y": "e", "e": bencode.List{re.code, re.msg}}
 	} else if err != nil {
 		return

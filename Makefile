@@ -1,7 +1,7 @@
 # Every target runs inside Docker; nothing is installed on the host.
 DEV := UID=$(shell id -u) GID=$(shell id -g) docker compose -f docker/dev.compose.yaml run --rm dev
 
-.PHONY: build test vet bench e2e perf compare compare-tools shell tidy down
+.PHONY: build test vet lint lint-go lint-sh check bench e2e perf compare compare-tools shell tidy down
 
 # make build [GOOS=android GOARCH=arm64]: static binary in the repo root,
 # named portal or portal-GOOS-GOARCH when cross-compiling.
@@ -17,6 +17,15 @@ test:
 	$(DEV) go test ./...
 vet:
 	$(DEV) sh -c 'test -z "$$(gofmt -l .)" && go vet ./...'
+# Static checks (.golangci.yml: gofmt, vet, staticcheck and more), shell
+# scripts, and go.mod/go.sum being tidy. prek runs these on commit.
+lint: lint-go lint-sh
+lint-go:
+	$(DEV) sh -c 'golangci-lint run ./... && go mod tidy -diff'
+lint-sh:
+	$(DEV) shellcheck -x -S warning test/e2e/*.sh test/bench/*.sh
+# Everything CI runs, except e2e.
+check: lint test
 bench:
 	$(DEV) go test -run '^$$' -bench . -benchmem ./...
 tidy:

@@ -1,0 +1,49 @@
+# golangci-lint v2 (make lint).
+version: "2"
+run:
+  timeout: 5m
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - errorlint
+    - misspell
+    - nilerr
+    - unconvert
+    - bodyclose
+    - copyloopvar
+    - gocritic
+  settings:
+    errorlint:
+      # connect wraps its own sentinel (ErrAuth, ErrRejected) and formats
+      # the cause with %v on purpose, so callers classify by the sentinel.
+      errorf: false
+    errcheck:
+      # Best effort by design: teardown, and datagrams on a lossy path
+      # (a lost probe or STUN answer is retried; an error here is no
+      # different from a drop).
+      exclude-functions:
+        # *net.UDPConn's setters are promoted from the unexported *net.conn.
+        - (*net.conn).SetReadDeadline
+        - (*net.conn).SetReadBuffer
+        - (*net.conn).SetWriteBuffer
+        - (net.Conn).SetReadDeadline
+        - (*os.File).SetReadDeadline
+        - (*net.UDPConn).WriteToUDPAddrPort
+        - (*net.TCPConn).CloseWrite
+        - (*net.TCPConn).SetLinger
+        - (*github.com/quic-go/quic-go.Conn).CloseWithError
+        - (*github.com/quic-go/quic-go.Stream).SetDeadline
+        - (*github.com/enriqueesanchz/portal/internal/punch.Socket).WriteTo
+  exclusions:
+    # Unchecked Close, Remove, Setenv, Fprint and the like.
+    presets: [std-error-handling, common-false-positives]
+    rules:
+      # Tests close and write in fixtures where a failure fails the test anyway.
+      - path: _test\.go
+        linters: [errcheck]
+formatters:
+  enable:
+    - gofmt

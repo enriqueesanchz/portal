@@ -197,7 +197,7 @@ func exchange(ctx context.Context, conn *net.UDPConn, req []byte, parse func([]b
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
 				break
 			}
 			if err != nil {

@@ -88,7 +88,9 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 		self.Forwarded = fwd.result(nat)
 	}
 	if err := punch.Feasible(self, host.Peer); err != nil {
-		<-answered // publish anyway, so the host learns why
+		if err := <-answered; err != nil { // publish anyway, so the host learns why
+			cfg.Log.Debug("publishing our record", "err", err)
+		}
 		return nil, err
 	}
 

@@ -119,7 +119,9 @@ func (s *striper) send(st *quic.SendStream) {
 func (s *striper) finish(st *quic.SendStream, total uint64) {
 	var end [frameHdr]byte
 	binary.BigEndian.PutUint64(end[:], total)
-	st.Write(end[:])
+	// If this fails the stream or connection is gone, and the receiver
+	// reports the stripe as cut short.
+	_, _ = st.Write(end[:])
 	st.Close()
 }
 
@@ -213,7 +215,7 @@ func (s *striper) lane(st *quic.ReceiveStream) {
 		s.mu.Lock()
 		if err != nil {
 			chunkPool.Put(b)
-			if err != io.EOF {
+			if !errors.Is(err, io.EOF) {
 				s.fail(err)
 			} else if !ended {
 				s.fail(errShortStripe)

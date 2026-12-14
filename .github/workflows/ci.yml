@@ -1,0 +1,60 @@
+# Every job runs the same make targets as a developer would, inside the
+# dev container (docker/Dockerfile), so CI and local runs can't drift.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: golangci-lint, go mod tidy, shellcheck
+        run: make lint
+      - name: prek hooks (whitespace, YAML, large files)
+        run: pipx run prek==0.6.1 run --all-files --skip lint-go --skip lint-sh --show-diff-on-failure
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+
+  cross:
+    # Platform-specific files (terminal, FIFOs, gateways) only compile here.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build and vet for every target
+        run: |
+          docker compose -f docker/dev.compose.yaml run --rm -T dev sh -c '
+            set -e
+            for t in linux/amd64 linux/arm64 darwin/arm64 windows/amd64 freebsd/amd64 openbsd/amd64 android/arm64; do
+              echo "== $t"
+              GOOS=${t%/*} GOARCH=${t#*/} go build -o /dev/null ./...
+              GOOS=${t%/*} GOARCH=${t#*/} go vet ./...
+            done'
+
+  e2e:
+    # Real binaries across emulated NATs (test/e2e), including routers that
+    # forward ports on request.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: e2e
+        run: test/e2e/run.sh matrix networks features portmap
+      - name: logs on failure
+        if: failure()
+        run: docker compose -f test/e2e/compose.yaml logs --tail 200

@@ -1,7 +1,12 @@
 # Development toolchain: everything Go-related lives here, not on the host.
 FROM golang:1.26-alpine AS dev
-RUN apk add --no-cache git make bash && \
+RUN apk add --no-cache git make bash shellcheck && \
     mkdir -p /cache && chmod 1777 /cache
+# Linters (make lint). Built here so they understand this Go version.
+ARG GOLANGCI_LINT=v2.16.0
+RUN GOBIN=/usr/local/bin GOMODCACHE=/tmp/mod GOCACHE=/tmp/build \
+      go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$GOLANGCI_LINT && \
+    rm -rf /tmp/mod /tmp/build
 ENV GOMODCACHE=/cache/mod GOCACHE=/cache/build GOPATH=/cache/gopath \
     CGO_ENABLED=0 HOME=/tmp
 WORKDIR /src

@@ -149,7 +149,7 @@ func (t *tunnel) serveTCP(s *quic.Stream) {
 		s.CancelWrite(codeDialFailed)
 		return
 	}
-	splice(c.(*net.TCPConn), s)
+	_ = splice(c.(*net.TCPConn), s) // failures reset both sides already
 }
 
 // splice copies both ways, propagating half-closes (FIN) and resets.
@@ -279,7 +279,7 @@ func (u *udpTable) open(id uint32, addr string) {
 	delete(u.pending, id)
 	u.mu.Unlock()
 	for _, p := range queued {
-		c.Write(p)
+		_, _ = c.Write(p) // a datagram: dropping it is what UDP does
 	}
 	go func() {
 		buf := make([]byte, 65536)
@@ -350,7 +350,7 @@ func (u *udpTable) receive(ctx context.Context) {
 		switch {
 		case f == nil:
 		case f.remote != nil:
-			f.remote.Write(payload)
+			_, _ = f.remote.Write(payload) // a datagram, as above
 		default:
 			f.local.WriteToUDPAddrPort(payload, f.client)
 		}
