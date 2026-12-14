@@ -106,18 +106,11 @@ type Session struct {
 	lanesAllow atomic.Bool // host: the main connection is authenticated
 	laneCount  atomic.Int32
 	maxLanes   atomic.Int32 // connections agreed on; on the host set before lanesAllow
-	striped    bool         // both sides stripe the pipe
 }
 
 // Lanes delivers the session's extra connections as they come up, and is
 // closed once there will be no more (never on a host that accepts lanes).
-// It is nil if the peer is an older portal that doesn't stripe the pipe.
-func (s *Session) Lanes() <-chan *quic.Conn {
-	if !s.striped {
-		return nil
-	}
-	return s.lanes
-}
+func (s *Session) Lanes() <-chan *quic.Conn { return s.lanes }
 
 // Close tears down the connection and the socket. It waits briefly for the
 // burned marker to reach the DHT.
@@ -322,7 +315,6 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	} else {
 		close(sess.lanes)
 	}
-	sess.striped = flags&peerFlags&flagLanes != 0
 	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: remote, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }
@@ -470,7 +462,6 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	} else {
 		close(sess.lanes)
 	}
-	sess.striped = flags&peerFlags&flagLanes != 0
 	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: addr, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }

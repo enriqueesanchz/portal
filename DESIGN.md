@@ -225,9 +225,7 @@ at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
 
 * **Control stream** (opened by the joiner, used for auth first): framed
   messages `type(1) len(2) payload`.
-* **Pipe**: striped over unidirectional streams (see Lanes), or one
-  bidirectional stream opened by the joiner when the peer is an older
-  portal. Copies use 256 KiB pooled buffers; `ReadFrom`/`WriteTo` are hidden so `io.Copy`
+* **Pipe**: striped over unidirectional streams (see Lanes). Copies use 256 KiB pooled buffers; `ReadFrom`/`WriteTo` are hidden so `io.Copy`
   doesn't fall back to its 32 KiB path.
 * **Shutting down cleanly** is subtle: `CONNECTION_CLOSE` discards
   unacknowledged data. So a side closes the connection only when (1) it
@@ -261,8 +259,8 @@ max 16) QUIC connections in total, called *lanes*, from the same socket to
 the same punched address. They need no new hole punching: the NAT mapping
 is the same 5-tuple, and QUIC tells them apart by connection ID.
 
-* **Negotiation**: the auth message's `flags` byte carries "lanes
-  supported" and, in its top 4 bits, the side's `--lanes` minus one. The
+* **Negotiation**: the top 4 bits of the auth message's `flags` byte carry
+  the side's `--lanes` minus one. The
   smaller count wins, so either side can limit or refuse lanes. The MAC
   covers the byte.
 * **Authentication**: each lane proves it belongs to this session with

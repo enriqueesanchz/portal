@@ -84,7 +84,7 @@ type Prompter func(remote netip.Addr, code string) (bool, error)
 // middle runs two sessions with different exporters, so it can't forward
 // the MACs, and it can't compute them without the ticket.
 //
-// flags carries our extra capabilities (flagLanes); it returns the peer's.
+// flags carries our lane count (laneFlags); it returns the peer's.
 func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys ticket.Keys, role ticket.Role, flags byte, confirm bool, prompt Prompter) (byte, error) {
 	state := conn.ConnectionState().TLS
 	ekm, err := state.ExportKeyingMaterial(exporter, nil, 32)
