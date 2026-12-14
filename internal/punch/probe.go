@@ -97,14 +97,18 @@ func NewProber(sock *Socket, keys ticket.Keys, role ticket.Role, log *slog.Logge
 func (p *Prober) Events() <-chan Event { return p.events }
 
 // AddPeer adds the peer's candidates, plus predicted ports if its NAT
-// allocates them sequentially.
-func (p *Prober) AddPeer(peer Peer) {
+// allocates them sequentially. No ports are predicted when either side has
+// a forwarded port: a spray probe that lands on the port the peer's NAT
+// opened towards our forwarded one would take that flow over, through our
+// NAT's regular mapping, which the peer's NAT filters.
+func (p *Prober) AddPeer(self, peer Peer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, a := range peer.Addrs {
 		p.addTarget(a)
 	}
-	if peer.NAT.Kind == Symmetric && peer.NAT.Mapped.IsValid() {
+	if peer.NAT.Kind == Symmetric && peer.NAT.Mapped.IsValid() &&
+		!peer.Forwarded.IsValid() && !self.Forwarded.IsValid() {
 		p.spray = predict(peer.NAT, sprayWindow)
 	}
 }

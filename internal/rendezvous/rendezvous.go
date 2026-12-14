@@ -40,9 +40,9 @@ const (
 
 // encode lays out a record as:
 //
-//	version(1) flags(1) created(8) kind(1) delta(2) mapped(addr) n(1) addrs(n)
+//	version(1) flags(1) created(8) kind(1) delta(2) mapped(addr) forwarded(addr) n(1) addrs(n)
 //
-// where each addr is family(1: 4 or 6) ip(4|16) port(2).
+// where each addr is family(1: 0 for none, 4 or 6) ip(0|4|16) port(2|0).
 func (r Record) encode() []byte {
 	b := []byte{recordVersion, 0}
 	if r.Burned {
@@ -52,6 +52,7 @@ func (r Record) encode() []byte {
 	b = append(b, byte(r.Peer.NAT.Kind))
 	b = binary.BigEndian.AppendUint16(b, uint16(r.Peer.NAT.Delta))
 	b = appendAddr(b, r.Peer.NAT.Mapped)
+	b = appendAddr(b, r.Peer.Forwarded)
 	b = append(b, byte(len(r.Peer.Addrs)))
 	for _, a := range r.Peer.Addrs {
 		b = appendAddr(b, a)
@@ -86,7 +87,10 @@ func decode(b []byte) (Record, error) {
 	r.Peer.NAT.Delta = int16(binary.BigEndian.Uint16(b[11:13]))
 	b = b[13:]
 	var err error
-	if r.Peer.NAT.Mapped, b, err = readAddr(b); err != nil || len(b) < 1 {
+	if r.Peer.NAT.Mapped, b, err = readAddr(b); err != nil {
+		return r, errBadRecord
+	}
+	if r.Peer.Forwarded, b, err = readAddr(b); err != nil || len(b) < 1 {
 		return r, errBadRecord
 	}
 	n := int(b[0])

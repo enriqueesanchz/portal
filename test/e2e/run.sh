@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end scenarios in isolated containers (see compose.yaml).
 #   run.sh [SECTION...]  matrix (all NAT pairs), networks (open, LAN,
-#                        blocked UDP), features (forwarding, ticket reuse)
+#                        blocked UDP), features (forwarding, ticket reuse),
+#                        portmap (routers that forward ports on request)
 #   run.sh perf          throughput of portal and plain TCP, with latency/loss
 set -uo pipefail
 export LC_ALL=C
@@ -110,6 +111,40 @@ networks() {
 	setup blocked port-restricted
 	transfer "outbound UDP blocked" peer_a peer_b 4
 
+}
+
+# The pairs the matrix expects to fail, with miniupnpd on one router. It
+# needs an internet outside the documentation ranges, so the networks are
+# recreated around it.
+portmap() {
+	echo "Port forwarding by the router (miniupnpd: UPnP, NAT-PMP, PCP):"
+	dc down -t 1 >/dev/null 2>&1
+	export INET=192.0.3
+	upnp_pair symmetric-random upnp symmetric-random "" ok
+	upnp_pair symmetric-random "" symmetric-random upnp ok
+	upnp_pair symmetric upnp symmetric-random "" ok
+	upnp_pair port-restricted upnp symmetric-random "" ok
+	upnp_pair symmetric-random upnp-only symmetric-random "" ok
+	upnp_pair symmetric-random "" port-restricted upnp ok
+	PORTAL="$PORTAL --no-portmap" upnp_pair symmetric-random upnp symmetric-random "" 4
+	dc down -t 1 >/dev/null 2>&1
+	unset INET UPNP_A UPNP_B
+}
+
+# upnp_pair NAT_A UPNP_A NAT_B UPNP_B WANT: a transfer, then checks that
+# the mapping is gone once portal exited.
+upnp_pair() {
+	local name left side
+	export UPNP_A=$2 UPNP_B=$4
+	setup "$1" "$3"
+	name="$1${2:++$2} <-> $3${4:++$4}"
+	[ "$PORTAL" = "${PORTAL%--no-portmap}" ] || name="$name, --no-portmap"
+	transfer "$name" peer_a peer_b "$5"
+	if [ "$5" = ok ]; then
+		side=${2:+a}${4:+b}
+		left=$(sh_in "nat_$side" 'iptables-legacy -t nat -S MINIUPNPD | grep -c DNAT')
+		report "  mapping removed on exit" 0 "$left" "($(sh_in "peer_$side" 'grep -o "Router forwards.*" /tmp/err'))"
+	fi
 }
 
 features() {

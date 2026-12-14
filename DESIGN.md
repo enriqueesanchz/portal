@@ -13,6 +13,7 @@ internal/bencode        the bencode subset the DHT needs
 internal/dht            KRPC, iterative lookups, BEP 44 client, storing node
 internal/stun           STUN Binding codec and server
 internal/punch          shared socket, NAT discovery, authenticated probing
+internal/portmap        asking the router to forward a port: PCP, NAT-PMP, UPnP
 internal/rendezvous     encrypted candidate records in DHT slots
 internal/connect        Host/Join: STUN → DHT → punching → QUIC → auth
 internal/tunnel         data plane: pipe, TCP and UDP forwarding
@@ -20,9 +21,10 @@ internal/cli            flags, FIFO mode, terminal prompt, exit codes
 test/e2e                docker compose topology with NAT routers
 ```
 
-Dependencies flow downwards: `cli → connect, tunnel → punch, rendezvous →
-dht, stun, ticket`. The only third-party module is `quic-go`; cryptography,
-HKDF, Ed25519 and the hybrid key exchange come from the standard library.
+Dependencies flow downwards: `cli → connect, tunnel → punch, rendezvous,
+portmap → dht, stun, ticket`. The only third-party code is quic-go and its
+`golang.org/x` modules; cryptography, HKDF, Ed25519 and the hybrid key
+exchange come from the standard library.
 
 ## One socket for everything
 
@@ -154,6 +156,47 @@ and classifies the *mapping* behaviour:
 *Filtering* behaviour is not measured. That needs RFC 5780 servers, which
 are rare, and probing handles every filtering type anyway.
 
+## Port forwarding by the router
+
+While STUN runs, `portmap.Map` asks the router to forward a public UDP port
+to the shared socket. A forwarded port takes packets from any address and
+port, so it turns either side into the easiest NAT there is, and makes
+the two pairs hole punching alone can't solve work: symmetric ↔ symmetric,
+and random symmetric ↔ port-restricted cone.
+
+* **Protocols.** PCP (RFC 6887) and NAT-PMP (RFC 6886) share port 5351 on
+  the default gateway; PCP goes first, and a NAT-PMP-only router answers
+  "unsupported version", which switches to NAT-PMP. In parallel, SSDP
+  searches for a UPnP Internet Gateway Device; UPnP is used only if neither
+  of the others answered, so there is never more than one mapping. A
+  router without any of them costs about a second (an ICMP "port
+  unreachable" ends PCP at once), and nothing waits for it but publishing
+  our record, which also waits for the DHT.
+* **The gateway** comes from the routing table (`/proc/net/route`, or the
+  routing socket on the BSDs and macOS). Where it can't be read (Windows,
+  Android), the `.1` of each private /24 we are on is tried.
+* **UPnP is LAN input**, so the description and control URLs must point at
+  the device that answered the search (no redirects, no proxy), and
+  responses are size-limited. Routers that only take permanent mappings
+  get one; one whose port is taken gets a random one.
+* **Double NAT.** The router's public address must equal the one STUN sees.
+  Behind a carrier's NAT it doesn't, the forward is useless, and it is
+  removed: only the outermost NAT matters.
+* **Lifetime.** Mappings ask for 5 minutes and are renewed at half of what
+  the router grants, so one left behind by a crash soon expires. Closing
+  the session removes it (waiting at most 1 s).
+* **The record** carries the forwarded address in a field of its own, so
+  the peer knows the pair is feasible, and in the candidate list.
+* **No spray with a forward.** If either side has a forwarded port, the
+  sequential-port spray is skipped. Our spray probe to the exact port the
+  peer's NAT opened towards our forwarded port would create a regular
+  outbound flow on our NAT first, and the peer's inbound packet to the
+  forward would then clash with it in conntrack and be dropped.
+
+`--no-portmap` (or `PORTAL_NO_PORTMAP=1`) turns this off. The e2e suite
+runs miniupnpd on the NAT routers (`run.sh portmap`), over PCP and over
+UPnP only.
+
 ## Hole punching
 
 Both sides probe every candidate of the other at once:
@@ -181,13 +224,15 @@ address: it works both ways.
 
 ### Feasibility
 
-When both sides are symmetric, no candidate can work without a relay.
-`punch.Feasible` rejects that immediately, on both sides (the joiner still
-publishes its record before giving up, so the host learns why).
+When both sides are symmetric and neither router forwards a port, no
+candidate can work without a relay. `punch.Feasible` rejects that
+immediately, on both sides (the joiner still publishes its record before
+giving up, so the host learns why).
 
 A random symmetric NAT facing a port-restricted cone is *not* rejected up
-front, because we can't measure filtering. It fails after `--punch-timeout`:
-the cone side would have to guess one port in 64k.
+front, because we can't measure filtering. Without a forwarded port it
+fails after `--punch-timeout`: the cone side would have to guess one port
+in 64k.
 
 ## One attempt per ticket
 

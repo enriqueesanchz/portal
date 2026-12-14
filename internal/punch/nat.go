@@ -162,22 +162,28 @@ func localAddrs() []netip.Addr {
 // Peer is what one side publishes about itself.
 type Peer struct {
 	NAT   NAT
-	Addrs []netip.AddrPort // LAN (host) candidates, mapped address included
+	Addrs []netip.AddrPort // LAN (host) candidates, mapped and forwarded addresses included
+	// Forwarded is a public address the router forwards to the socket
+	// (see internal/portmap): it takes packets from any address and port,
+	// whatever the NAT kind.
+	Forwarded netip.AddrPort
 }
 
 const maxCandidates = 24
 
-// LocalPeer gathers our candidates: every local address on our port, and
-// the public mapping when there is a NAT.
-func (s *Socket) LocalPeer(n NAT) Peer {
-	p := Peer{NAT: n}
+// LocalPeer gathers our candidates: every local address on our port, the
+// public mapping when there is a NAT, and the forwarded address if any.
+func (s *Socket) LocalPeer(n NAT, forwarded netip.AddrPort) Peer {
+	p := Peer{NAT: n, Forwarded: forwarded}
 	for _, ip := range localAddrs() {
-		if len(p.Addrs) < maxCandidates-1 {
+		if len(p.Addrs) < maxCandidates-2 {
 			p.Addrs = append(p.Addrs, netip.AddrPortFrom(ip, s.Port()))
 		}
 	}
-	if n.Mapped.IsValid() && !slices.Contains(p.Addrs, n.Mapped) {
-		p.Addrs = append(p.Addrs, n.Mapped)
+	for _, a := range []netip.AddrPort{n.Mapped, forwarded} {
+		if a.IsValid() && !slices.Contains(p.Addrs, a) {
+			p.Addrs = append(p.Addrs, a)
+		}
 	}
 	return p
 }
@@ -185,10 +191,15 @@ func (s *Socket) LocalPeer(n NAT) Peer {
 // ErrNoPath is wrapped by every hole-punching failure.
 var ErrNoPath = errors.New("no direct path")
 
-// Feasible rejects pairs that cannot be punched without a relay.
-func Feasible(local, remote Kind) error {
-	if local.IsSymmetric() && remote.IsSymmetric() {
-		return fmt.Errorf("%w: both sides are behind symmetric NATs (ours: %s, peer: %s)", ErrNoPath, local, remote)
+// Feasible rejects pairs that cannot be punched without a relay: both
+// sides behind symmetric NATs, unless a router forwards a port to one.
+func Feasible(local, remote Peer) error {
+	if local.Forwarded.IsValid() || remote.Forwarded.IsValid() {
+		return nil
+	}
+	if l, r := local.NAT.Kind, remote.NAT.Kind; l.IsSymmetric() && r.IsSymmetric() {
+		return fmt.Errorf("%w: both sides are behind symmetric NATs and neither router forwards a port (ours: %s, peer: %s)",
+			ErrNoPath, l, r)
 	}
 	return nil
 }

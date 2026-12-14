@@ -14,8 +14,9 @@ import (
 func TestPublishFetch(t *testing.T) {
 	store, keys := &MemStore{}, ticket.New().Keys()
 	want := Record{Created: time.Unix(1700000000, 0), Peer: punch.Peer{
-		NAT:   punch.NAT{Kind: punch.Symmetric, Delta: -2, Mapped: netip.MustParseAddrPort("203.0.113.1:5000")},
-		Addrs: []netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:5000"), netip.MustParseAddrPort("[2001:db8::2]:5000")},
+		NAT:       punch.NAT{Kind: punch.Symmetric, Delta: -2, Mapped: netip.MustParseAddrPort("203.0.113.1:5000")},
+		Addrs:     []netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:5000"), netip.MustParseAddrPort("[2001:db8::2]:5000")},
+		Forwarded: netip.MustParseAddrPort("203.0.113.1:6000"),
 	}}
 	ex := NewExchange(store, keys)
 	if err := ex.Publish(t.Context(), ticket.Host, want); err != nil {

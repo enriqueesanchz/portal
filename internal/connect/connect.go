@@ -17,6 +17,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/enriqueesanchz/portal/internal/portmap"
 	"github.com/enriqueesanchz/portal/internal/punch"
 	"github.com/enriqueesanchz/portal/internal/rendezvous"
 	"github.com/enriqueesanchz/portal/internal/ticket"
@@ -45,6 +46,9 @@ const (
 	StepAnswer              // joiner: publishing our record for the host
 	StepPunch               // probing until a path answers
 	StepSecure              // QUIC handshake and ticket authentication
+	// StepPortmap is reported once (Done only) when the router answered
+	// or not, after StepNetwork: Forwarded is valid if it forwards a port.
+	StepPortmap
 )
 
 // Event reports that a step started or finished. Steps may overlap: the
@@ -57,6 +61,9 @@ type Event struct {
 	Addr    netip.AddrPort // StepPunch, StepSecure: the peer's address
 	Expires time.Time      // StepWait: when the ticket expires
 	RTT     time.Duration  // StepSecure: estimated from the handshake
+
+	Forwarded netip.AddrPort // StepPortmap: the public address the router forwards to us
+	Via       string         // StepPortmap: how it was asked (PCP, NAT-PMP, UPnP)
 }
 
 // Config configures either side.
@@ -72,6 +79,7 @@ type Config struct {
 	FindTimeout  time.Duration // joiner: how long to look for the host's record
 	PunchTimeout time.Duration // how long probing may take once both records are known
 	Lanes        int           // most connections to use, the main one included; 0 or 1 for one (see lanes.go)
+	NoPortmap    bool          // don't ask the router to forward a port
 	OnTicket     func(ticket.Ticket)
 }
 
@@ -99,6 +107,7 @@ type Session struct {
 	Control *quic.Stream
 	Role    ticket.Role
 	sock    *punch.Socket
+	fwd     *forwarder
 	pending sync.WaitGroup // background DHT writes
 
 	lanes      chan *quic.Conn
@@ -124,34 +133,116 @@ func (s *Session) Close() error {
 	case <-done:
 	case <-time.After(3 * time.Second):
 	}
+	s.fwd.close()
 	return s.sock.Close()
 }
 
-func start(ctx context.Context, cfg *Config) (*punch.Socket, punch.NAT, error) {
+// start opens the socket and learns our NAT, while asking the router to
+// forward a port in the background.
+func start(ctx context.Context, cfg *Config) (*punch.Socket, punch.NAT, *forwarder, error) {
 	cfg.defaults()
 	sock, err := punch.Listen(cfg.Port)
 	if err != nil {
-		return nil, punch.NAT{}, err
+		return nil, punch.NAT{}, nil, err
 	}
+	fwd := forward(ctx, sock.Port(), cfg)
 	cfg.Progress(Event{Step: StepNetwork})
 	nat, err := sock.Discover(ctx, cfg.STUN)
 	if err != nil {
+		fwd.close()
 		sock.Close()
-		return nil, punch.NAT{}, err
+		return nil, punch.NAT{}, nil, err
+	}
+	if nat.Kind == punch.Open {
+		fwd.cancel() // nothing to forward
 	}
 	cfg.Log.Debug("nat discovered", "kind", nat.Kind, "mapped", nat.Mapped, "delta", nat.Delta, "port", sock.Port())
 	cfg.Progress(Event{Step: StepNetwork, Done: true, NAT: nat})
-	return sock, nat, nil
+	return sock, nat, fwd, nil
+}
+
+// portmapTimeout bounds asking the router; it runs while STUN and the DHT
+// do, and only publishing our record waits for it.
+const portmapTimeout = 2 * time.Second
+
+// forwarder asks the router to forward a public port to our socket (see
+// internal/portmap), so that peers whose NAT picks a new port for every
+// destination can reach us.
+type forwarder struct {
+	cfg    *Config
+	cancel context.CancelFunc
+	done   chan struct{}
+	m      *portmap.Mapping // set before done is closed
+	once   sync.Once
+	addr   netip.AddrPort
+}
+
+func forward(ctx context.Context, port uint16, cfg *Config) *forwarder {
+	ctx, cancel := context.WithTimeout(ctx, portmapTimeout)
+	f := &forwarder{cfg: cfg, cancel: cancel, done: make(chan struct{})}
+	if cfg.NoPortmap {
+		cancel()
+		close(f.done)
+		return f
+	}
+	go func() {
+		defer close(f.done)
+		defer cancel()
+		m, err := portmap.Map(ctx, port, cfg.Log)
+		if err != nil {
+			cfg.Log.Debug("no port forward", "err", err)
+			return
+		}
+		f.m = m
+	}()
+	return f
+}
+
+// result waits for the router's answer and returns the address it forwards
+// to us. A router behind another NAT (a carrier's) has a public address
+// that isn't ours: its forward is useless and is dropped.
+func (f *forwarder) result(nat punch.NAT) netip.AddrPort {
+	f.once.Do(func() {
+		<-f.done
+		if f.m == nil {
+			f.cfg.Progress(Event{Step: StepPortmap, Done: true, NAT: nat})
+			return
+		}
+		if f.m.External.Addr() != nat.Mapped.Addr() || nat.Kind == punch.Open {
+			f.cfg.Log.Debug("router forwards a port, but its public address isn't ours: another NAT is in front",
+				"router", f.m.External, "ours", nat.Mapped)
+			f.m.Close()
+			f.m = nil
+			f.cfg.Progress(Event{Step: StepPortmap, Done: true, NAT: nat})
+			return
+		}
+		f.addr = f.m.External
+		f.cfg.Progress(Event{Step: StepPortmap, Done: true, NAT: nat, Forwarded: f.addr, Via: f.m.Via})
+	})
+	return f.addr
+}
+
+// close removes the forward, if any.
+func (f *forwarder) close() {
+	if f == nil {
+		return
+	}
+	f.cancel()
+	<-f.done
+	f.once.Do(func() {}) // a result still running finishes first
+	if f.m != nil {
+		f.m.Close()
+	}
 }
 
 // Host creates a ticket, publishes our candidates and waits for the one
 // peer that may connect.
 func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
-	sock, nat, err := start(ctx, &cfg)
+	sock, nat, fwd, err := start(ctx, &cfg)
 	if err != nil {
 		return nil, err
 	}
-	sess := &Session{sock: sock, Role: ticket.Host, lanes: make(chan *quic.Conn, MaxLanes)}
+	sess := &Session{sock: sock, fwd: fwd, Role: ticket.Host, lanes: make(chan *quic.Conn, MaxLanes)}
 	defer func() {
 		if err != nil {
 			sess.Close()
@@ -162,8 +253,9 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	keys := t.Keys()
 	created := time.Now()
 	ex := rendezvous.NewExchange(cfg.Store, keys)
-	self := sock.LocalPeer(nat)
-	cfg.Log.Debug("our candidates", "addrs", self.Addrs)
+	// Our record waits for the router's answer, which comes long before
+	// the DHT is ready to store it.
+	self := func() punch.Peer { return sock.LocalPeer(nat, fwd.result(nat)) }
 	ctx, cancel := context.WithDeadline(ctx, created.Add(ticket.Lifetime))
 	defer cancel()
 
@@ -177,6 +269,14 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	cfg.Progress(Event{Step: StepPublish})
 	cfg.Progress(Event{Step: StepWait, Expires: created.Add(ticket.Lifetime)})
 	go func() {
+		prepared := make(chan struct{})
+		go func() {
+			defer close(prepared)
+			ex.Prepare(ctx, ticket.Host)
+		}()
+		self := self()
+		cfg.Log.Debug("our candidates", "addrs", self.Addrs, "forwarded", self.Forwarded)
+		<-prepared
 		if err := ex.Publish(ctx, ticket.Host, rendezvous.Record{Created: created, Peer: self}); err != nil {
 			if ctx.Err() == nil {
 				failed <- fmt.Errorf("publishing to the DHT: %w", err)
@@ -223,7 +323,7 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 		sess.pending.Go(func() {
 			bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer bcancel()
-			ex.Publish(bctx, ticket.Host, rendezvous.Record{Created: created, Burned: true, Peer: self})
+			ex.Publish(bctx, ticket.Host, rendezvous.Record{Created: created, Burned: true, Peer: self()})
 		})
 		return &base, nil
 	}
@@ -243,14 +343,15 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 		if err != nil {
 			return
 		}
-		cfg.Log.Debug("peer record", "nat", rec.Peer.NAT.Kind, "addrs", rec.Peer.Addrs)
+		cfg.Log.Debug("peer record", "nat", rec.Peer.NAT.Kind, "addrs", rec.Peer.Addrs, "forwarded", rec.Peer.Forwarded)
 		cfg.Progress(Event{Step: StepWait, Done: true, PeerNAT: rec.Peer.NAT.Kind})
-		if err := punch.Feasible(nat.Kind, rec.Peer.NAT.Kind); err != nil {
+		self := self()
+		if err := punch.Feasible(self, rec.Peer); err != nil {
 			failed <- err
 			return
 		}
 		cfg.Progress(Event{Step: StepPunch})
-		prober.AddPeer(rec.Peer)
+		prober.AddPeer(self, rec.Peer)
 		select {
 		case <-time.After(cfg.PunchTimeout + 10*time.Second):
 			if !burned.Load() {
@@ -348,12 +449,12 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 		defer fcancel()
 		host, hostErr = ex.Await(fctx, ticket.Host, pollEvery)
 	}()
-	sock, nat, err := start(ctx, &cfg)
+	sock, nat, fwd, err := start(ctx, &cfg)
 	if err != nil {
 		<-found
 		return nil, err
 	}
-	sess := &Session{sock: sock, Role: ticket.Join, lanes: make(chan *quic.Conn, MaxLanes)}
+	sess := &Session{sock: sock, fwd: fwd, Role: ticket.Join, lanes: make(chan *quic.Conn, MaxLanes)}
 	defer func() {
 		if err != nil {
 			sess.Close()
@@ -371,29 +472,35 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	case time.Since(host.Created) > ticket.Lifetime:
 		return nil, ErrExpired
 	}
-	cfg.Log.Debug("host record", "nat", host.Peer.NAT.Kind, "addrs", host.Peer.Addrs)
+	cfg.Log.Debug("host record", "nat", host.Peer.NAT.Kind, "addrs", host.Peer.Addrs, "forwarded", host.Peer.Forwarded)
 	cfg.Progress(Event{Step: StepLookup, Done: true, PeerNAT: host.Peer.NAT.Kind})
 
 	cfg.Progress(Event{Step: StepAnswer})
 	answered := make(chan error, 1)
 	go func() {
 		<-prepared
-		self := sock.LocalPeer(nat)
-		cfg.Log.Debug("our candidates", "addrs", self.Addrs)
+		self := sock.LocalPeer(nat, fwd.result(nat))
+		cfg.Log.Debug("our candidates", "addrs", self.Addrs, "forwarded", self.Forwarded)
 		err := ex.Publish(jctx, ticket.Join, rendezvous.Record{Created: host.Created, Peer: self})
 		if err == nil {
 			cfg.Progress(Event{Step: StepAnswer, Done: true})
 		}
 		answered <- err
 	}()
-	if err := punch.Feasible(nat.Kind, host.Peer.NAT.Kind); err != nil {
+	// Behind a symmetric NAT, whether our router forwards a port decides
+	// whether a path is possible and whether to predict the host's ports.
+	self := punch.Peer{NAT: nat}
+	if nat.Kind.IsSymmetric() {
+		self.Forwarded = fwd.result(nat)
+	}
+	if err := punch.Feasible(self, host.Peer); err != nil {
 		<-answered // publish anyway, so the host learns why
 		return nil, err
 	}
 
 	cfg.Progress(Event{Step: StepPunch})
 	prober := punch.NewProber(sock, keys, ticket.Join, cfg.Log)
-	prober.AddPeer(host.Peer)
+	prober.AddPeer(self, host.Peer)
 	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()
 	go prober.Run(pctx)

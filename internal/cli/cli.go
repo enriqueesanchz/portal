@@ -58,6 +58,8 @@ Flags:
       --dht LIST                   DHT bootstrap nodes, comma-separated (env PORTAL_DHT)
       --port N                     local UDP port (default: random)
       --punch-timeout DURATION     how long hole punching may take (default 20s)
+      --no-portmap                 don't ask the router to forward a port (UPnP,
+                                   NAT-PMP, PCP; env PORTAL_NO_PORTMAP=1)
       --lanes N                    parallel connections, 1 to 16; the lower of both
                                    sides' values is used (default 8, env PORTAL_LANES)
   -q, --quiet                      print only the ticket and errors
@@ -93,6 +95,7 @@ type options struct {
 	expose, local    listFlag
 	confirm, verbose bool
 	quiet, version   bool
+	noPortmap        bool
 	fifo             fifoFlag
 	keylog           string
 	stun, dht        string
@@ -104,6 +107,7 @@ type options struct {
 
 func parse(args []string, stderr io.Writer) (*options, error) {
 	o := &options{stun: os.Getenv("PORTAL_STUN"), dht: os.Getenv("PORTAL_DHT")}
+	o.noPortmap, _ = strconv.ParseBool(os.Getenv("PORTAL_NO_PORTMAP"))
 	fs := flag.NewFlagSet("portal", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
@@ -118,6 +122,7 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.BoolVar(&o.quiet, "q", false, "")
 	fs.BoolVar(&o.quiet, "quiet", false, "")
 	fs.BoolVar(&o.confirm, "confirm", false, "")
+	fs.BoolVar(&o.noPortmap, "no-portmap", o.noPortmap, "")
 	fs.BoolVar(&o.version, "version", false, "")
 	fs.Var(&o.fifo, "fifo", "")
 	fs.StringVar(&o.keylog, "keylog", "", "")
@@ -293,7 +298,7 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	cfg := connect.Config{
 		STUN: split(o.stun), Store: store, Log: log, Progress: progress(st),
 		Confirm: o.confirm, Prompt: confirmPrompt(st, terminalPrompt()), Port: o.port, PunchTimeout: o.punchTimeout,
-		Lanes: o.lanes,
+		Lanes: o.lanes, NoPortmap: o.noPortmap,
 	}
 	if o.keylog != "" {
 		f, err := os.OpenFile(o.keylog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

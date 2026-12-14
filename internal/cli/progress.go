@@ -27,6 +27,10 @@ func progress(s *status) func(connect.Event) {
 			s.begin(ev.Step, "Checking your network", nil)
 		case ev.Step == connect.StepNetwork:
 			s.end(ev.Step, describeNAT(ev.NAT))
+		case ev.Step == connect.StepPortmap && ev.Forwarded.IsValid():
+			// Not a step of its own: it finishes while others run.
+			s.done("Router forwards " + ev.Forwarded.String() + " to us · " + ev.Via)
+		case ev.Step == connect.StepPortmap:
 			switch ev.NAT.Kind {
 			case punch.Symmetric:
 				s.note("  Peers behind symmetric NATs (mobile data, some offices) won't reach you.")

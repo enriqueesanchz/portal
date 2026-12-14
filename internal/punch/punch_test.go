@@ -30,7 +30,10 @@ func TestClassify(t *testing.T) {
 			t.Errorf("classify(%v) = %v/%d, want %v/%d", c.mapped, n.Kind, n.Delta, c.kind, c.delta)
 		}
 	}
-	if Feasible(Symmetric, SymmetricRandom) == nil || Feasible(Symmetric, Cone) != nil {
+	sym, rnd, cone := Peer{NAT: NAT{Kind: Symmetric}}, Peer{NAT: NAT{Kind: SymmetricRandom}}, Peer{NAT: NAT{Kind: Cone}}
+	fwd := rnd
+	fwd.Forwarded = netip.MustParseAddrPort("203.0.113.1:4000")
+	if Feasible(sym, rnd) == nil || Feasible(sym, cone) != nil || Feasible(sym, fwd) != nil || Feasible(fwd, rnd) != nil {
 		t.Error("Feasible")
 	}
 	p := predict(NAT{Mapped: ap("1.2.3.4:65530"), Delta: 1}, 100)
@@ -57,9 +60,9 @@ func TestProbeAuthentication(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	stranger.AddPeer(Peer{Addrs: []netip.AddrPort{hostAddr}})
+	stranger.AddPeer(Peer{}, Peer{Addrs: []netip.AddrPort{hostAddr}})
 	go stranger.Run(ctx)
-	join.AddPeer(Peer{Addrs: []netip.AddrPort{hostAddr}})
+	join.AddPeer(Peer{}, Peer{Addrs: []netip.AddrPort{hostAddr}})
 	go join.Run(ctx)
 	go host.Run(ctx) // knows nothing: learns the joiner from its pings
 
