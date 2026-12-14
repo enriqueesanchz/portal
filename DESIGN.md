@@ -68,11 +68,14 @@ Why a home-grown DHT client instead of a library: portal only needs
 `get`/`put` of mutable items, read-only (BEP 43). The client is ~300 lines,
 has no dependencies, and does two things generic libraries don't:
 
-* **Cheap polling.** The host polls the joiner's slot every second. After one
+* **Cheap polling.** Each side polls the other's slot every 250 ms, since
+  the host can't connect before it sees the joiner's record. After one
   full lookup (~100 packets, ~6 s on the real DHT) the client remembers the
-  k closest nodes and their write tokens, and later `Get`s ask only those
-  (k packets, ~0.3 s). Every fifth poll does a full walk in case the set
-  moved. The burned marker reuses the cached tokens too.
+  k closest nodes and their write tokens, and later `Get`s ask 3 of those
+  in turn (3 packets). So each node sees one or two queries a second, below
+  the 5 per second at which libtorrent blocks an IP. A full walk runs every
+  5 s in case the set moved. The burned marker reuses the cached tokens
+  too.
 * **Bounded lookups.** Many public nodes never answer: about two thirds of
   those a lookup contacts, measured on the public DHT. Lookups run 8
   queries in parallel with a 1 s timeout and a total budget of 8 s. A query

@@ -32,6 +32,11 @@ var (
 // Step is a stage of setting up a session, reported through Config.Progress.
 type Step int
 
+// pollEvery is how often each side looks for the other's record. Once the
+// first lookup found the nodes that hold it, a poll is 3 small packets
+// (see dht.Client.Get).
+const pollEvery = 250 * time.Millisecond
+
 const (
 	StepNetwork Step = iota // STUN: our public address and NAT
 	StepPublish             // host: publishing our record to the DHT
@@ -235,7 +240,7 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	}()
 
 	go func() {
-		rec, err := ex.Await(ctx, ticket.Join, time.Second)
+		rec, err := ex.Await(ctx, ticket.Join, pollEvery)
 		if err != nil {
 			return
 		}
@@ -340,7 +345,7 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 		defer close(found)
 		fctx, fcancel := context.WithTimeout(ctx, cfg.FindTimeout)
 		defer fcancel()
-		host, hostErr = ex.Await(fctx, ticket.Host, time.Second)
+		host, hostErr = ex.Await(fctx, ticket.Host, pollEvery)
 	}()
 	sock, nat, err := start(ctx, &cfg)
 	if err != nil {

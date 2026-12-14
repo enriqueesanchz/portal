@@ -41,7 +41,12 @@ const (
 	earlyStore   = 1500 * time.Millisecond
 	lookupBudget = 8 * time.Second // then use the closest nodes found so far
 	maxContacts  = 256
-	refreshEvery = 5 // full lookup every n-th Get of the same target
+	// Polling a missing key walks the DHT again every refreshAfter, and in
+	// between asks pollNodes of the k nodes found last, in turn. Each node
+	// then sees at most a query or two per second even when polled every
+	// 250 ms: libtorrent blocks IPs that send it more than 5 per second.
+	refreshAfter = 5 * time.Second
+	pollNodes    = 3
 )
 
 // ErrNoNodes means no DHT node answered, e.g. because UDP is blocked.
@@ -54,7 +59,8 @@ type Client struct {
 	bootstrap []string
 
 	mu      sync.Mutex
-	closest map[nodeID][]answer // last full lookup's answer, per target
+	closest map[nodeID][]answer  // last full lookup's answer, per target
+	walked  map[nodeID]time.Time // when, for Get
 	gets    map[nodeID]int
 	items   map[nodeID]*putItem // last item Put, per target
 }
@@ -66,7 +72,7 @@ func NewClient(bootstrap []string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{bootstrap: bootstrap, closest: map[nodeID][]answer{}, gets: map[nodeID]int{}, items: map[nodeID]*putItem{}}
+	c := &Client{bootstrap: bootstrap, closest: map[nodeID][]answer{}, walked: map[nodeID]time.Time{}, gets: map[nodeID]int{}, items: map[nodeID]*putItem{}}
 	rand.Read(c.id[:])
 	c.rpc = newRPC(conn, nil)
 	return c, nil
@@ -227,13 +233,16 @@ func (c *Client) Prepare(ctx context.Context, pub ed25519.PublicKey) error {
 // necessarily the one with the highest seq. Waiting for every close node
 // to answer or time out costs seconds, while the first copy usually turns
 // up within one; callers must tolerate a stale value. Repeated Gets of a
-// missing key (polling) ask the nodes found last time instead of walking
-// the DHT again, which turns a ~100-packet lookup into k packets.
+// missing key (polling) ask a few of the nodes found last time instead of
+// walking the DHT again, which turns a ~100-packet lookup into 3 packets.
 func (c *Client) Get(ctx context.Context, pub ed25519.PublicKey) (value []byte, seq int64, found bool, err error) {
 	target := targetOf(pub)
 	c.mu.Lock()
 	c.gets[target]++
-	full := c.gets[target]%refreshEvery == 1 || len(c.closest[target]) == 0
+	full := len(c.closest[target]) == 0 || time.Since(c.walked[target]) > refreshAfter
+	if full {
+		c.walked[target] = time.Now()
+	}
 	c.mu.Unlock()
 
 	nodes, item, err := c.lookup(ctx, target, pub, c.seeds(target, full), lookupOpts{firstItem: true})
@@ -265,8 +274,9 @@ func (c *Client) seeds(target nodeID, full bool) lookupSeeds {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		s := lookupSeeds{noExpand: true}
-		for _, a := range c.closest[target] {
-			s.contacts = append(s.contacts, a.contact)
+		nodes := c.closest[target]
+		for i := range min(pollNodes, len(nodes)) {
+			s.contacts = append(s.contacts, nodes[(c.gets[target]*pollNodes+i)%len(nodes)].contact)
 		}
 		return s
 	}
