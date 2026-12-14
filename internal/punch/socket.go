@@ -31,6 +31,7 @@ const socketBuffer = 8 << 20
 type Socket struct {
 	Transport *quic.Transport
 	conn      *net.UDPConn
+	nat64     netip.Prefix // set by Discover on IPv6-only networks with NAT64
 
 	mu       sync.Mutex
 	stunWait map[stun.TxID]chan netip.AddrPort

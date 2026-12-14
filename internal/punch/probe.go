@@ -110,6 +110,9 @@ func (p *Prober) AddPeer(self, peer Peer) {
 	if peer.NAT.Kind == Symmetric && peer.NAT.Mapped.IsValid() &&
 		!peer.Forwarded.IsValid() && !self.Forwarded.IsValid() {
 		p.spray = predict(peer.NAT, sprayWindow)
+		for i, a := range p.spray {
+			p.spray[i] = via64(p.sock.nat64, a)
+		}
 	}
 }
 
@@ -134,6 +137,7 @@ func predict(n NAT, window int) []netip.AddrPort {
 }
 
 func (p *Prober) addTarget(a netip.AddrPort) {
+	a = via64(p.sock.nat64, a)
 	if a.IsValid() && p.targets[a] == nil {
 		p.targets[a] = &target{}
 	}

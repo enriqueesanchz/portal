@@ -87,3 +87,21 @@ func TestProbeAuthentication(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+func TestNAT64(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("2001:db8:64::c000:aa"), netip.MustParseAddr("192.0.0.170")}
+	p := nat64Prefix(ips)
+	if p != netip.MustParsePrefix("2001:db8:64::/96") {
+		t.Fatalf("prefix = %v", p)
+	}
+	if got := via64(p, netip.MustParseAddrPort("203.0.113.7:4000")); got != netip.MustParseAddrPort("[2001:db8:64::cb00:7107]:4000") {
+		t.Errorf("via64 = %v", got)
+	}
+	v6 := netip.MustParseAddrPort("[2001:db8::1]:4000")
+	if via64(p, v6) != v6 || via64(netip.Prefix{}, netip.MustParseAddrPort("1.2.3.4:5")) != netip.MustParseAddrPort("1.2.3.4:5") {
+		t.Error("via64 changed an address it should pass through")
+	}
+	if nat64Prefix([]netip.Addr{netip.MustParseAddr("2001:db8::1")}).IsValid() {
+		t.Error("prefix from an unrelated AAAA")
+	}
+}

@@ -58,12 +58,14 @@ func (s *Socket) Discover(ctx context.Context, servers []string) (NAT, error) {
 	var mapped []netip.AddrPort
 	var resolveErr error
 	resolved := 0
+	s.nat64 = discoverNAT64(ctx)
 	for _, srv := range servers {
 		addr, err := resolve(ctx, srv)
 		if err != nil {
 			resolveErr = err
 			continue
 		}
+		addr = via64(s.nat64, addr)
 		resolved++
 		qctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		m, err := s.stunQuery(qctx, addr)

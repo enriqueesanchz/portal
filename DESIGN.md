@@ -156,6 +156,16 @@ and classifies the *mapping* behaviour:
 *Filtering* behaviour is not measured. That needs RFC 5780 servers, which
 are rare, and probing handles every filtering type anyway.
 
+### IPv6-only networks (NAT64)
+
+Without an IPv4 route, `Discover` asks DNS for `ipv4only.arpa` (RFC 7050).
+If DNS64 synthesizes an AAAA record for it, the network has NAT64 and the
+record reveals its /96 prefix. STUN servers and every IPv4 candidate of
+the peer (spray included) are then addressed as prefix+IPv4 (RFC 6052).
+The mapped address STUN reports is the NAT64's public IPv4 one, which the
+peer reaches like any NAT's. Phones usually translate on their own (464XLAT),
+so this matters most for laptops on IPv6-only Wi-Fi.
+
 ## Port forwarding by the router
 
 While STUN runs, `portmap.Map` asks the router to forward a public UDP port
