@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,14 +30,11 @@ const (
 	codeLaneLost    quic.ApplicationErrorCode = 4
 )
 
-// maxStripes bounds the lanes a striped pipe may use (connect.MaxLanes).
-const maxStripes = 16
-
 // Stream types, sent as the first byte of every data stream.
 const (
 	streamPipe   = 1
 	streamTCP    = 2
-	streamStripe = 3 // then index(1) count(1): one of the pipe's stripes
+	streamStripe = 3 // one of the pipe's stripes (stripe.go)
 )
 
 // Control messages: type(1) length(2) payload.
@@ -72,7 +68,8 @@ type tunnel struct {
 	lanesMu sync.Mutex
 	lanes   []*quic.Conn
 	next    atomic.Uint32 // round robin over conn and lanes
-	stripes []*quic.Stream
+	striper *striper
+	striped bool // the pipe is striped, as lanes were agreed on
 	host    bool
 	opts    Options
 	ctrlMu  sync.Mutex
@@ -85,8 +82,8 @@ type tunnel struct {
 
 // Run serves the tunnel until the pipe is done in both directions (unless
 // Persistent), the peer closes the connection, or ctx is cancelled. lanes
-// are extra connections to the same peer (connect.Session.Lanes): the
-// joiner's must all be there, closed channel, when Run starts.
+// delivers extra connections to the same peer as they come up
+// (connect.Session.Lanes); nil if the peers agreed on none.
 func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lanes <-chan *quic.Conn, opts Options) error {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.DiscardHandler)
@@ -95,7 +92,7 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 		opts.Warn = func(string, ...any) {}
 	}
 	t := &tunnel{
-		conn: conn, ctrl: ctrl, host: host, opts: opts,
+		conn: conn, ctrl: ctrl, host: host, opts: opts, striped: lanes != nil,
 		sent: make(chan struct{}), received: make(chan struct{}), peerDone: make(chan struct{}),
 	}
 	t.udp.init(t)
@@ -104,22 +101,6 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 	go t.readControl()
 	go t.acceptStreams(connCtx, conn)
 	defer t.closeLanes()
-	if host {
-		go func() {
-			for {
-				select {
-				case l := <-lanes:
-					t.addLane(connCtx, l)
-				case <-connCtx.Done():
-					return
-				}
-			}
-		}()
-	} else if lanes != nil {
-		for l := range lanes {
-			t.addLane(connCtx, l)
-		}
-	}
 	go t.udp.receive(connCtx)
 	for _, f := range opts.Local {
 		if err := t.listen(connCtx, f); err != nil {
@@ -132,6 +113,23 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 			return t.closeReason(err)
 		}
 	}
+	// The data doesn't wait for lanes: each one adds a stripe when it is up.
+	go func() {
+		for {
+			select {
+			case l, ok := <-lanes:
+				if !ok {
+					return
+				}
+				t.addLane(connCtx, l)
+				if !host {
+					t.openStripe(connCtx, l)
+				}
+			case <-connCtx.Done():
+				return
+			}
+		}
+	}()
 
 	finished := t.pipeFinished()
 	if opts.Persistent {
@@ -195,57 +193,47 @@ func (t *tunnel) closeReason(err error) error {
 	return err
 }
 
-// openPipe opens the pipe stream, or one stripe per connection.
+// openPipe opens the pipe: a plain stream, or the first stripe.
 func (t *tunnel) openPipe(ctx context.Context) error {
-	conns := t.conns()
-	if len(conns) == 1 {
-		s, err := t.conn.OpenStreamSync(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := s.Write([]byte{streamPipe}); err != nil {
-			return err
-		}
-		go t.pipe(s)
-		return nil
+	if t.striped {
+		return t.openStripe(ctx, t.conn)
 	}
-	streams := make([]*quic.Stream, len(conns))
-	for i, c := range conns {
-		s, err := c.OpenStreamSync(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := s.Write([]byte{streamStripe, byte(i), byte(len(conns))}); err != nil {
-			return err
-		}
-		streams[i] = s
+	s, err := t.conn.OpenStreamSync(ctx)
+	if err != nil {
+		return err
 	}
-	go t.pipeStriped(streams)
+	if _, err := s.Write([]byte{streamPipe}); err != nil {
+		return err
+	}
+	go t.pipe(s)
 	return nil
 }
 
-// addStripe collects the peer's stripes; the pipe starts with the last one.
+func (t *tunnel) openStripe(ctx context.Context, c *quic.Conn) error {
+	s, err := c.OpenStreamSync(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := s.Write([]byte{streamStripe}); err != nil {
+		return err
+	}
+	t.addStripe(s)
+	return nil
+}
+
+// addStripe adds a stream to the striped pipe; the first one starts it.
 func (t *tunnel) addStripe(s *quic.Stream) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(s, hdr[:]); err != nil {
-		return
-	}
-	i, n := int(hdr[0]), int(hdr[1])
 	t.lanesMu.Lock()
-	if t.stripes == nil && n >= 2 && n <= maxStripes {
-		t.stripes = make([]*quic.Stream, n)
+	st := t.striper
+	first := st == nil
+	if first {
+		st = newStriper(onlyWriter{t.opts.Output})
+		t.striper = st
 	}
-	if i >= len(t.stripes) || n != len(t.stripes) || t.stripes[i] != nil {
-		t.lanesMu.Unlock()
-		s.CancelRead(codeForbidden)
-		s.CancelWrite(codeForbidden)
-		return
-	}
-	t.stripes[i] = s
-	complete := !slices.Contains(t.stripes, nil)
 	t.lanesMu.Unlock()
-	if complete {
-		t.pipeStriped(t.stripes)
+	st.add(s)
+	if first {
+		go t.pipeStriped(st)
 	}
 }
 
@@ -332,19 +320,19 @@ func (t *tunnel) pipe(s *quic.Stream) {
 }
 
 // pipeStriped is pipe over the stripes of all lanes.
-func (t *tunnel) pipeStriped(streams []*quic.Stream) {
+func (t *tunnel) pipeStriped(st *striper) {
 	go func() {
 		defer close(t.sent)
 		var in io.Reader = strings.NewReader("")
 		if t.opts.Input != nil {
 			in = onlyReader{t.opts.Input}
 		}
-		if err := sendStriped(streams, in); err != nil {
+		if err := st.sendAll(in); err != nil {
 			t.opts.Log.Debug("pipe send", "err", err)
 		}
 	}()
 	defer close(t.received)
-	err := recvStriped(streams, onlyWriter{t.opts.Output})
+	err := st.recvAll()
 	var out errOutput
 	var se *quic.StreamError
 	switch {

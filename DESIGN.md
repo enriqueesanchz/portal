@@ -273,8 +273,13 @@ is the same 5-tuple, and QUIC tells them apart by connection ID.
   connection authenticated (`GetConfigForClient` waits for that), and no
   more than were agreed. A lane that fails authentication is closed and changes nothing
   else.
-* **Pipe striping**: with several connections the pipe opens one stream per
-  connection and sends frames `seq(8) len(4) data` of up to 128 KiB. Each
+* **Pipe striping**: when lanes were agreed the pipe is a set of streams,
+  one per connection, carrying frames `seq(8) len(4) data` of up to
+  128 KiB. Data starts on the main connection's stream right away; each
+  lane adds its stream once it's up, so lanes don't delay the first byte.
+  At the end of input every stream gets an end frame (`seq` = number of
+  chunks, `len` 0), so the receiver never needs to know how many streams
+  there will be. Each
   sender takes the next chunk from shared input, so a faster lane takes
   more. The receiver reorders by `seq`, with a window of 256 chunks. A
   lane blocks while its chunk is beyond the window. That can't deadlock:

@@ -96,15 +96,16 @@ func laneHello(key []byte, role ticket.Role, ekm []byte) []byte {
 	return m.Sum(b)
 }
 
-// dialLanes opens up to n-1 lanes to addr. Lanes that fail are left out:
-// fewer lanes only cost speed.
-func dialLanes(ctx context.Context, tr *quic.Transport, addr netip.AddrPort, tlsConf *tls.Config, key []byte, n int) []*quic.Conn {
+// dialLanes opens up to n-1 lanes to addr and sends each to out as soon as
+// it is authenticated; out must have room for them. Lanes that fail are
+// left out: fewer lanes only cost speed. It returns how many it opened.
+func dialLanes(ctx context.Context, tr *quic.Transport, addr netip.AddrPort, tlsConf *tls.Config, key []byte, n int, out chan<- *quic.Conn) int {
 	ctx, cancel := context.WithTimeout(ctx, laneTimeout)
 	defer cancel()
 	var (
-		mu    sync.Mutex
-		lanes []*quic.Conn
-		wg    sync.WaitGroup
+		mu  sync.Mutex
+		got int
+		wg  sync.WaitGroup
 	)
 	for range min(n, MaxLanes) - 1 {
 		wg.Go(func() {
@@ -122,12 +123,17 @@ func dialLanes(ctx context.Context, tr *quic.Transport, addr netip.AddrPort, tls
 			}
 			s.Close()
 			mu.Lock()
-			lanes = append(lanes, conn)
-			mu.Unlock()
+			defer mu.Unlock()
+			if ctx.Err() != nil { // the session is closing
+				conn.CloseWithError(0, "")
+				return
+			}
+			got++
+			out <- conn
 		})
 	}
 	wg.Wait()
-	return lanes
+	return got
 }
 
 // acceptLanes authenticates the lanes the joiner dials and passes them on.

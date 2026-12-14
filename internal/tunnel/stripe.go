@@ -3,7 +3,6 @@ package tunnel
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"sync"
 
@@ -13,7 +12,10 @@ import (
 // Striping spreads one byte stream over several QUIC streams, one per lane
 // (connection), and puts it back together in order. Each chunk is framed as
 // seq(8) len(4) data; lanes take the next chunk when they are ready, so
-// faster lanes carry more.
+// faster lanes carry more. Streams join while data flows: the pipe starts on
+// the main connection and each lane adds its stream once it is up. When the
+// input ends, every stream gets an end frame, seq = number of chunks and
+// len 0, then FIN; the receiver is done once it has written that many.
 const (
 	chunkSize = 128 << 10
 	// window bounds how far ahead of the next chunk the receiver buffers:
@@ -29,25 +31,92 @@ var chunkPool = sync.Pool{New: func() any { b := make([]byte, frameHdr+chunkSize
 // streams failing.
 type errOutput struct{ error }
 
-// sendStriped copies in to the streams, then closes them.
-func sendStriped(streams []*quic.Stream, in io.Reader) error {
-	chunks := make(chan *[]byte, len(streams))
-	errs := make(chan error, len(streams))
-	var wg sync.WaitGroup
-	for _, s := range streams {
-		wg.Go(func() {
-			for b := range chunks {
-				_, err := s.Write(*b)
-				chunkPool.Put(b)
-				if err != nil {
-					errs <- err
-					for range chunks { // drain so the reader can't block
-					}
-					return
-				}
-			}
-		})
+var errShortStripe = errors.New("striped stream ended early")
+
+type striper struct {
+	out io.Writer
+
+	chunks chan *[]byte // to the send goroutines; closed at the end of input
+	sendWG sync.WaitGroup
+
+	mu      sync.Mutex
+	cond    sync.Cond
+	streams []*quic.Stream
+	sendErr error
+	sendEnd bool   // input ended: total is set, new streams only get the end frame
+	total   uint64 // chunks sent
+
+	// receiving
+	next      uint64
+	pending   map[uint64]*[]byte
+	open      int  // streams still being read
+	end       bool // the peer's end frame arrived: peerTotal is set
+	peerTotal uint64
+	err       error // first receive failure; stops everything
+}
+
+func newStriper(out io.Writer) *striper {
+	s := &striper{out: out, chunks: make(chan *[]byte, 4), pending: map[uint64]*[]byte{}}
+	s.cond.L = &s.mu
+	return s
+}
+
+// add starts sending and receiving on st. Streams added after the input
+// ended only carry the end frame.
+func (s *striper) add(st *quic.Stream) {
+	s.mu.Lock()
+	if s.err != nil {
+		s.mu.Unlock()
+		st.CancelRead(codeOutputGone)
+		st.CancelWrite(codeOutputGone)
+		return
 	}
+	s.streams = append(s.streams, st)
+	s.open++
+	if s.sendEnd {
+		go s.finish(st, s.total)
+	} else {
+		s.sendWG.Add(1) // before sendAll's Wait: both hold mu
+		go func() {
+			defer s.sendWG.Done()
+			s.send(st)
+		}()
+	}
+	s.mu.Unlock()
+	go s.lane(st)
+}
+
+func (s *striper) send(st *quic.Stream) {
+	for b := range s.chunks {
+		_, err := st.Write(*b)
+		chunkPool.Put(b)
+		if err != nil {
+			s.mu.Lock()
+			if s.sendErr == nil {
+				s.sendErr = err
+			}
+			s.mu.Unlock()
+			for range s.chunks { // drain so the reader can't block
+			}
+			return
+		}
+	}
+	s.mu.Lock()
+	total := s.total
+	s.mu.Unlock()
+	s.finish(st, total)
+}
+
+// finish sends the end frame and FIN.
+func (s *striper) finish(st *quic.Stream, total uint64) {
+	var end [frameHdr]byte
+	binary.BigEndian.PutUint64(end[:], total)
+	st.Write(end[:])
+	st.Close()
+}
+
+// sendAll copies in to the streams until EOF or a stream fails.
+func (s *striper) sendAll(in io.Reader) error {
 	var seq uint64
 	var err error
 	for {
@@ -59,85 +128,69 @@ func sendStriped(streams []*quic.Stream, in io.Reader) error {
 			binary.BigEndian.PutUint32((*b)[8:], uint32(n))
 			*b = (*b)[:frameHdr+n]
 			seq++
-			select {
-			case chunks <- b:
-			case err = <-errs:
-			}
+			s.chunks <- b
 		} else {
 			chunkPool.Put(b)
 		}
-		if err != nil || rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
+		s.mu.Lock()
+		err = s.sendErr
+		s.mu.Unlock()
+		if rerr != nil && rerr != io.EOF {
 			err = rerr
+		}
+		if err != nil || rerr != nil {
 			break
 		}
 	}
-	close(chunks)
-	wg.Wait()
+	s.mu.Lock()
+	s.total, s.sendEnd = seq, true
+	s.mu.Unlock()
+	close(s.chunks)
+	s.sendWG.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err == nil {
-		select {
-		case err = <-errs:
-		default:
-		}
+		err = s.sendErr
 	}
-	for _, s := range streams {
-		if err != nil {
-			s.CancelWrite(codeOutputGone)
-		} else {
-			s.Close()
+	if err != nil {
+		for _, st := range s.streams {
+			st.CancelWrite(codeOutputGone)
 		}
 	}
 	return err
 }
 
-// reorder holds chunks that arrived ahead of the next one to write.
-type reorder struct {
-	mu      sync.Mutex
-	cond    sync.Cond
-	next    uint64
-	pending map[uint64]*[]byte
-	open    int   // lanes still sending
-	err     error // first failure; stops everything
-}
-
-// recvStriped copies the streams to out in order. Failures to write out are
-// returned as errOutput.
-func recvStriped(streams []*quic.Stream, out io.Writer) error {
-	r := &reorder{pending: map[uint64]*[]byte{}, open: len(streams)}
-	r.cond.L = &r.mu
-	for _, s := range streams {
-		go r.lane(s)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// recvAll writes the chunks to out in order until the peer's end frame.
+// Failures to write out are returned as errOutput.
+func (s *striper) recvAll() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for {
-		b, ok := r.pending[r.next]
+		b, ok := s.pending[s.next]
 		switch {
-		case r.err != nil:
-			return r.err
+		case s.err != nil:
+			return s.err
 		case ok:
-			delete(r.pending, r.next)
-			r.next++
-			r.cond.Broadcast()
-			r.mu.Unlock()
-			_, err := out.Write((*b)[frameHdr:])
+			delete(s.pending, s.next)
+			s.next++
+			s.cond.Broadcast()
+			s.mu.Unlock()
+			_, err := s.out.Write((*b)[frameHdr:])
 			chunkPool.Put(b)
-			r.mu.Lock()
+			s.mu.Lock()
 			if err != nil {
-				r.fail(errOutput{err})
-				for _, s := range streams {
-					s.CancelRead(codeOutputGone)
+				s.fail(errOutput{err})
+				for _, st := range s.streams {
+					st.CancelRead(codeOutputGone)
 				}
-				return r.err
+				return s.err
 			}
-		case r.open == 0 && len(r.pending) == 0:
+		case s.end && s.next == s.peerTotal:
 			return nil
-		case r.open == 0:
-			return fmt.Errorf("striped stream ended without chunk %d", r.next)
+		case s.open == 0:
+			return errShortStripe
 		default:
-			r.cond.Wait()
+			s.cond.Wait()
 		}
 	}
 }
@@ -145,52 +198,67 @@ func recvStriped(streams []*quic.Stream, out io.Writer) error {
 // lane reads one stream's chunks. A chunk more than window ahead waits: the
 // one we need next is then at the head of another lane (each lane's chunks
 // are in order), so this can't deadlock.
-func (r *reorder) lane(s *quic.Stream) {
+func (s *striper) lane(st *quic.Stream) {
+	ended := false
 	for {
 		b := chunkPool.Get().(*[]byte)
-		err := readFrame(s, b)
-		r.mu.Lock()
+		err := readFrame(st, b)
+		s.mu.Lock()
 		if err != nil {
 			chunkPool.Put(b)
-			if err == io.EOF {
-				r.open--
-			} else {
-				r.fail(err)
+			if err != io.EOF {
+				s.fail(err)
+			} else if !ended {
+				s.fail(errShortStripe)
 			}
-			r.cond.Broadcast()
-			r.mu.Unlock()
+			s.open--
+			s.cond.Broadcast()
+			s.mu.Unlock()
 			return
 		}
 		seq := binary.BigEndian.Uint64(*b)
-		for seq >= r.next+window && r.err == nil {
-			r.cond.Wait()
+		if len(*b) == frameHdr { // end frame
+			chunkPool.Put(b)
+			if s.end && seq != s.peerTotal {
+				s.fail(errors.New("striped stream: end frames disagree"))
+			}
+			s.end, s.peerTotal, ended = true, seq, true
+			s.cond.Broadcast()
+			s.mu.Unlock()
+			continue
 		}
-		if r.err != nil {
-			r.mu.Unlock()
+		for seq >= s.next+window && s.err == nil {
+			s.cond.Wait()
+		}
+		if s.err != nil || ended || seq < s.next {
+			if s.err == nil {
+				s.fail(errors.New("striped stream: chunk out of place"))
+			}
+			s.mu.Unlock()
 			chunkPool.Put(b)
 			return
 		}
-		r.pending[seq] = b
-		r.cond.Broadcast()
-		r.mu.Unlock()
+		s.pending[seq] = b
+		s.cond.Broadcast()
+		s.mu.Unlock()
 	}
 }
 
-func (r *reorder) fail(err error) {
-	if r.err == nil {
-		r.err = err
+func (s *striper) fail(err error) {
+	if s.err == nil {
+		s.err = err
 	}
-	r.cond.Broadcast()
+	s.cond.Broadcast()
 }
 
-// readFrame reads one chunk into b; io.EOF only at a frame boundary.
+// readFrame reads one frame into b; io.EOF only at a frame boundary.
 func readFrame(s io.Reader, b *[]byte) error {
 	*b = (*b)[:cap(*b)]
 	if _, err := io.ReadFull(s, (*b)[:frameHdr]); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32((*b)[8:])
-	if n == 0 || n > chunkSize {
+	if n > chunkSize {
 		return errors.New("bad chunk length")
 	}
 	*b = (*b)[:frameHdr+int(n)]

@@ -105,13 +105,18 @@ type Session struct {
 	stopLanes  context.CancelFunc
 	lanesAllow atomic.Bool // host: the main connection is authenticated
 	laneCount  atomic.Int32
-	maxLanes   atomic.Int32 // host: connections agreed on, set before lanesAllow
+	maxLanes   atomic.Int32 // connections agreed on; on the host set before lanesAllow
 }
 
-// Lanes delivers the session's extra connections: the joiner's are all
-// there when Join returns, the host's arrive as the joiner dials them. The
-// channel is never closed on the host.
-func (s *Session) Lanes() <-chan *quic.Conn { return s.lanes }
+// Lanes delivers the session's extra connections as they come up, or is
+// nil if the peers agreed on a single connection. The joiner's channel is
+// closed once it dialed them all; the host's never is.
+func (s *Session) Lanes() <-chan *quic.Conn {
+	if s.maxLanes.Load() <= 1 {
+		return nil
+	}
+	return s.lanes
+}
 
 // Close tears down the connection and the socket. It waits briefly for the
 // burned marker to reach the DHT.
@@ -450,13 +455,17 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 		if err != nil {
 			return nil, err
 		}
-		lanes := dialLanes(ctx, sock.Transport, addr, tlsConf, key, n)
-		cfg.Log.Debug("lanes", "want", n-1, "got", len(lanes))
-		for _, l := range lanes {
-			sess.lanes <- l
-		}
+		sess.maxLanes.Store(int32(n))
+		lctx, lcancel := context.WithCancel(context.WithoutCancel(ctx))
+		sess.stopLanes = lcancel
+		go func() {
+			got := dialLanes(lctx, sock.Transport, addr, tlsConf, key, n, sess.lanes)
+			cfg.Log.Debug("lanes", "want", n-1, "got", got)
+			close(sess.lanes)
+		}()
+	} else {
+		close(sess.lanes)
 	}
-	close(sess.lanes)
 	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: addr, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }
