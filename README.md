@@ -235,9 +235,11 @@ make test     # unit and integration tests
 make bench    # in-process throughput benchmark
 make e2e      # real binaries across emulated NATs (docker compose)
 make perf     # portal vs plain TCP, with emulated latency and loss
+make compare  # portal vs similar tools (see BENCHMARK.md)
 ```
 
-Design decisions are documented in [DESIGN.md](DESIGN.md).
+Design decisions are documented in [DESIGN.md](DESIGN.md), and benchmark
+results in [BENCHMARK.md](BENCHMARK.md).
 
 ## License
 
