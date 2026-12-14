@@ -243,6 +243,55 @@ at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
   (first 5), since quic-go grows the limit from ~1.1 KB to ~1.4 KB with
   DPLPMTUD.
 
+## Lanes: parallel connections
+
+quic-go only implements NewReno congestion control and can't plug in
+another. NewReno halves its window on every loss event and grows it by one
+packet per round trip, so on a long path with a little random loss (Wi-Fi,
+busy links) one connection is stuck far below the link rate. Kernel TCP
+(CUBIC) recovers faster, and tools like croc open several TCP streams.
+
+Throughput under random loss grows about linearly with the number of
+independent controllers. So the joiner opens `PORTAL_LANES` (default 8,
+max 16) QUIC connections in total, called *lanes*, from the same socket to
+the same punched address. They need no new hole punching: the NAT mapping
+is the same 5-tuple, and QUIC tells them apart by connection ID.
+
+* **Negotiation**: the auth message's `flags` byte carries "lanes
+  supported". Both sides must set it, and the MAC covers it.
+* **Authentication**: each lane proves it belongs to this session with
+  `HMAC(laneKey, "LANE" ‖ role ‖ lane exporter)`, where `laneKey =
+  HMAC(auth key, "portal/v1/lanes" ‖ main exporter)`. Knowing the ticket
+  isn't enough; a lane must also be tied to the live session.
+* **Admission**: the ticket is already burned, so the host admits further
+  connections only from the main connection's address, only after that
+  connection authenticated (`GetConfigForClient` waits for that), and at
+  most 16. A lane that fails authentication is closed and changes nothing
+  else.
+* **Pipe striping**: with several connections the pipe opens one stream per
+  connection and sends frames `seq(8) len(4) data` of up to 128 KiB. Each
+  sender takes the next chunk from shared input, so a faster lane takes
+  more. The receiver reorders by `seq`, with a window of 256 chunks. A
+  lane blocks while its chunk is beyond the window. That can't deadlock:
+  each lane delivers its own chunks in order, so the chunk that's missing
+  sits at the head of some lane, and that lane isn't blocked.
+* **Forwarded TCP** connections are spread round robin over the lanes (one
+  stream each, so there's no reordering). UDP datagrams and the control
+  stream stay on the main connection.
+* **Failure**: if a lane dies mid-transfer, data on it is lost, so the
+  transfer aborts ("one of the parallel connections failed") instead of
+  hanging.
+
+Trade-off: on a shared bottleneck, eight Reno lanes take about as much as
+two CUBIC TCP flows, comparable to multi-stream transfer tools. The default
+is 8 because the bench shows the lossy transfer clearly faster than with 4
+and no cost on clean links, where encryption and copying on the CPU are
+the limit. `PORTAL_LANES=1` turns them off.
+
+Measuring this needs care. netem drops whole GSO/TSO batches, which looks
+like burst loss and penalizes every tool unfairly, so the lossy bench
+scenario disables offloads and GSO on both ends.
+
 ## CLI details
 
 * The `flag` package stops at the first positional argument, so parsing

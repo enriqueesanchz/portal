@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -278,6 +279,7 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	cfg := connect.Config{
 		STUN: split(o.stun), Store: store, Log: log, Progress: progress(st),
 		Confirm: o.confirm, Prompt: confirmPrompt(st, terminalPrompt()), Port: o.port, PunchTimeout: o.punchTimeout,
+		Lanes: lanes(),
 	}
 	if o.keylog != "" {
 		f, err := os.OpenFile(o.keylog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -341,7 +343,7 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	if m.down.Load() == 0 {
 		st.show(m.liveLine(st))
 	}
-	err = tunnel.Run(ctx, sess.Conn, sess.Control, sess.Role == ticket.Host, topts)
+	err = tunnel.Run(ctx, sess.Conn, sess.Control, sess.Role == ticket.Host, sess.Lanes(), topts)
 	st.show(nil)
 	if err == nil && !topts.Persistent {
 		// Start below unterminated output. Through a pipe the other
@@ -352,4 +354,15 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		st.done(m.summary())
 	}
 	return err
+}
+
+// defaultLanes is how many connections the joiner opens to the host (see
+// connect/lanes.go); PORTAL_LANES overrides it, 1 for a single connection.
+const defaultLanes = 8
+
+func lanes() int {
+	if n, err := strconv.Atoi(os.Getenv("PORTAL_LANES")); err == nil && n >= 1 {
+		return n
+	}
+	return defaultLanes
 }

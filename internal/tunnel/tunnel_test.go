@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -61,8 +62,15 @@ func pair(tb testing.TB, hostCfg, joinCfg connect.Config) (host, join *connect.S
 	return
 }
 
+// TestPipeBothWays also runs the pipe striped over several lanes.
 func TestPipeBothWays(t *testing.T) {
-	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{})
+	for _, lanes := range []int{1, 4} {
+		t.Run(fmt.Sprint(lanes, " lanes"), func(t *testing.T) { testPipe(t, lanes) })
+	}
+}
+
+func testPipe(t *testing.T, lanes int) {
+	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{Lanes: lanes})
 	if herr != nil || jerr != nil {
 		t.Fatalf("connect: host %v, join %v", herr, jerr)
 	}
@@ -72,11 +80,11 @@ func TestPipeBothWays(t *testing.T) {
 	var gotUp, gotDown bytes.Buffer
 	errs := make(chan error, 2)
 	go func() {
-		errs <- tunnel.Run(t.Context(), host.Conn, host.Control, true,
+		errs <- tunnel.Run(t.Context(), host.Conn, host.Control, true, host.Lanes(),
 			tunnel.Options{Input: bytes.NewReader(down), Output: &gotUp})
 	}()
 	go func() {
-		errs <- tunnel.Run(t.Context(), join.Conn, join.Control, false,
+		errs <- tunnel.Run(t.Context(), join.Conn, join.Control, false, join.Lanes(),
 			tunnel.Options{Input: bytes.NewReader(up), Output: &gotDown})
 	}()
 	for range 2 {
@@ -109,7 +117,7 @@ func TestConfirm(t *testing.T) {
 }
 
 func TestForwardTCPAndUDP(t *testing.T) {
-	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{})
+	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{Lanes: 3})
 	if herr != nil || jerr != nil {
 		t.Fatalf("connect: host %v, join %v", herr, jerr)
 	}
@@ -139,20 +147,22 @@ func TestForwardTCPAndUDP(t *testing.T) {
 	expose := func(s string) tunnel.Target { x, _ := tunnel.ParseExpose(s); return x }
 	fwd := func(s string) tunnel.Forward { f, _ := tunnel.ParseForward(s); return f }
 	tcpTarget, udpTarget := echoTCP.Addr().String(), "udp:"+echoUDP.LocalAddr().String()
-	go tunnel.Run(t.Context(), host.Conn, host.Control, true, tunnel.Options{
+	go tunnel.Run(t.Context(), host.Conn, host.Control, true, host.Lanes(), tunnel.Options{
 		Persistent: true, Expose: []tunnel.Target{expose(tcpTarget), expose(udpTarget)}})
-	go tunnel.Run(t.Context(), join.Conn, join.Control, false, tunnel.Options{
+	go tunnel.Run(t.Context(), join.Conn, join.Control, false, join.Lanes(), tunnel.Options{
 		Persistent: true, Local: []tunnel.Forward{fwd("34567:" + tcpTarget), fwd("udp:34568:" + udpTarget[4:]), fwd("34569:9")}})
 	time.Sleep(100 * time.Millisecond) // listeners start asynchronously
 
-	c, err := net.Dial("tcp", "127.0.0.1:34567")
-	if err != nil {
-		t.Fatal(err)
-	}
-	msg := bytes.Repeat([]byte("portal"), 100_000)
-	go func() { c.Write(msg); c.(*net.TCPConn).CloseWrite() }()
-	if got, err := io.ReadAll(c); err != nil || !bytes.Equal(got, msg) {
-		t.Fatalf("tcp echo: %d bytes, err %v", len(got), err)
+	for range 3 { // round robin: each over another lane
+		c, err := net.Dial("tcp", "127.0.0.1:34567")
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := bytes.Repeat([]byte("portal"), 100_000)
+		go func() { c.Write(msg); c.(*net.TCPConn).CloseWrite() }()
+		if got, err := io.ReadAll(c); err != nil || !bytes.Equal(got, msg) {
+			t.Fatalf("tcp echo: %d bytes, err %v", len(got), err)
+		}
 	}
 
 	u, _ := net.Dial("udp", "127.0.0.1:34568")
@@ -184,9 +194,9 @@ func BenchmarkThroughput(b *testing.B) {
 	b.SetBytes(chunk)
 	src := &repeatReader{left: int64(b.N) * chunk, buf: make([]byte, 256<<10)}
 	b.ResetTimer()
-	go tunnel.Run(b.Context(), join.Conn, join.Control, false, tunnel.Options{Input: src, Output: io.Discard})
+	go tunnel.Run(b.Context(), join.Conn, join.Control, false, nil, tunnel.Options{Input: src, Output: io.Discard})
 	counter := &countWriter{}
-	if err := tunnel.Run(b.Context(), host.Conn, host.Control, true, tunnel.Options{Output: counter}); err != nil {
+	if err := tunnel.Run(b.Context(), host.Conn, host.Control, true, nil, tunnel.Options{Output: counter}); err != nil {
 		b.Fatal(err)
 	}
 	if counter.n != int64(b.N)*chunk {

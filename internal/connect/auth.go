@@ -83,11 +83,13 @@ type Prompter func(remote netip.Addr, code string) (bool, error)
 // where the exporter value is unique to this TLS session: a man in the
 // middle runs two sessions with different exporters, so it can't forward
 // the MACs, and it can't compute them without the ticket.
-func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys ticket.Keys, role ticket.Role, confirm bool, prompt Prompter) error {
+//
+// flags carries our extra capabilities (flagLanes); it returns the peer's.
+func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys ticket.Keys, role ticket.Role, flags byte, confirm bool, prompt Prompter) (byte, error) {
 	state := conn.ConnectionState().TLS
 	ekm, err := state.ExportKeyingMaterial(exporter, nil, 32)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		ctrl.SetDeadline(dl)
@@ -96,23 +98,27 @@ func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys 
 	}
 	defer ctrl.SetDeadline(time.Time{})
 
-	var flags byte
 	if confirm {
 		flags |= flagConfirm
 	}
 	if _, err := ctrl.Write(hello(keys, role, flags, ekm)); err != nil {
-		return err
+		return 0, err
 	}
 	var peer [helloLen]byte
 	if _, err := io.ReadFull(ctrl, peer[:]); err != nil {
-		return fmt.Errorf("%w: %v", ErrAuth, err)
+		return 0, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
 	want := hello(keys, role.Peer(), peer[5], ekm)
 	if !hmac.Equal(peer[:], want) {
-		return ErrAuth
+		return 0, ErrAuth
 	}
+	peerFlags := peer[5]
+	return peerFlags, confirmCodes(conn, ctrl, ekm, confirm || peerFlags&flagConfirm != 0, confirm, prompt)
+}
 
-	if !confirm && peer[5]&flagConfirm == 0 {
+// confirmCodes runs the --confirm exchange, if either side asked for it.
+func confirmCodes(conn *quic.Conn, ctrl *quic.Stream, ekm []byte, either, confirm bool, prompt Prompter) error {
+	if !either {
 		return nil
 	}
 	// Either side asked for --confirm, so both must confirm: a leaked

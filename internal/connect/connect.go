@@ -66,6 +66,7 @@ type Config struct {
 	Port         int           // local UDP port, 0 for any
 	FindTimeout  time.Duration // joiner: how long to look for the host's record
 	PunchTimeout time.Duration // how long probing may take once both records are known
+	Lanes        int           // joiner: connections to use, the main one included (see lanes.go)
 	OnTicket     func(ticket.Ticket)
 }
 
@@ -94,11 +95,24 @@ type Session struct {
 	Role    ticket.Role
 	sock    *punch.Socket
 	pending sync.WaitGroup // background DHT writes
+
+	lanes      chan *quic.Conn
+	stopLanes  context.CancelFunc
+	lanesAllow atomic.Bool // host: the main connection is authenticated
+	laneCount  atomic.Int32
 }
+
+// Lanes delivers the session's extra connections: the joiner's are all
+// there when Join returns, the host's arrive as the joiner dials them. The
+// channel is never closed on the host.
+func (s *Session) Lanes() <-chan *quic.Conn { return s.lanes }
 
 // Close tears down the connection and the socket. It waits briefly for the
 // burned marker to reach the DHT.
 func (s *Session) Close() error {
+	if s.stopLanes != nil {
+		s.stopLanes()
+	}
 	done := make(chan struct{})
 	go func() { s.pending.Wait(); close(done) }()
 	select {
@@ -132,7 +146,7 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	if err != nil {
 		return nil, err
 	}
-	sess := &Session{sock: sock, Role: ticket.Host}
+	sess := &Session{sock: sock, Role: ticket.Host, lanes: make(chan *quic.Conn, MaxLanes)}
 	defer func() {
 		if err != nil {
 			sess.Close()
@@ -179,7 +193,22 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	var burned atomic.Bool
 	qconf := quicConfig()
 	base := *qconf
+	var mainAddr atomic.Pointer[netip.AddrPort]
+	authed := make(chan struct{})
 	qconf.GetConfigForClient = func(info *quic.ClientInfo) (*quic.Config, error) {
+		// Once the peer is authenticated it may add lanes, and only it:
+		// they come from the same address, and must authenticate too. The
+		// joiner may dial them before we have checked its hello.
+		if p := mainAddr.Load(); p != nil && addrOf(info.RemoteAddr) == *p {
+			select {
+			case <-authed:
+			case <-time.After(laneTimeout):
+			}
+			if !sess.lanesAllow.Load() || sess.laneCount.Add(1) >= MaxLanes {
+				return nil, errors.New("refused")
+			}
+			return &base, nil
+		}
 		wctx, wcancel := context.WithTimeout(ctx, time.Second)
 		defer wcancel()
 		if !prober.WaitValidated(wctx, addrOf(info.RemoteAddr)) || !burned.CompareAndSwap(false, true) {
@@ -197,7 +226,12 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	if err != nil {
 		return nil, err
 	}
-	defer ln.Close() // established connections survive; later attempts are refused
+	keepListening := false
+	defer func() {
+		if !keepListening {
+			ln.Close() // established connections survive; later attempts are refused
+		}
+	}()
 
 	go func() {
 		rec, err := ex.Await(ctx, ticket.Join, time.Second)
@@ -246,6 +280,7 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	}
 	sess.Conn = conn
 	remote := addrOf(conn.RemoteAddr())
+	mainAddr.Store(&remote)
 	cfg.Progress(Event{Step: StepPunch, Done: true, Addr: remote})
 	cfg.Progress(Event{Step: StepSecure, Addr: remote})
 	actx, acancel := context.WithTimeout(ctx, 10*time.Second)
@@ -253,9 +288,23 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	if sess.Control, err = conn.AcceptStream(actx); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
-	if err := authenticate(ctx, conn, sess.Control, keys, ticket.Host, cfg.Confirm, cfg.Prompt); err != nil {
+	peerFlags, err := authenticate(ctx, conn, sess.Control, keys, ticket.Host, flagLanes, cfg.Confirm, cfg.Prompt)
+	defer close(authed) // after lanesAllow is set
+	if err != nil {
 		conn.CloseWithError(1, "authentication failed")
 		return nil, err
+	}
+	if peerFlags&flagLanes != 0 {
+		key, err := laneKey(conn, keys)
+		if err != nil {
+			return nil, err
+		}
+		// Lanes live as long as the session, not the ticket.
+		lctx, lcancel := context.WithCancel(context.WithoutCancel(ctx))
+		sess.stopLanes = func() { lcancel(); ln.Close() }
+		keepListening = true
+		sess.lanesAllow.Store(true)
+		go acceptLanes(lctx, ln, key, sess.lanes)
 	}
 	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: remote, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
@@ -295,7 +344,7 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 		<-found
 		return nil, err
 	}
-	sess := &Session{sock: sock, Role: ticket.Join}
+	sess := &Session{sock: sock, Role: ticket.Join, lanes: make(chan *quic.Conn, MaxLanes)}
 	defer func() {
 		if err != nil {
 			sess.Close()
@@ -382,10 +431,27 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	if sess.Control, err = conn.OpenStreamSync(ctx); err != nil {
 		return nil, err
 	}
-	if err := authenticate(ctx, conn, sess.Control, keys, ticket.Join, cfg.Confirm, cfg.Prompt); err != nil {
+	var flags byte
+	if cfg.Lanes > 1 {
+		flags = flagLanes
+	}
+	peerFlags, err := authenticate(ctx, conn, sess.Control, keys, ticket.Join, flags, cfg.Confirm, cfg.Prompt)
+	if err != nil {
 		conn.CloseWithError(1, "authentication failed")
 		return nil, err
 	}
+	if flags&peerFlags&flagLanes != 0 {
+		key, err := laneKey(conn, keys)
+		if err != nil {
+			return nil, err
+		}
+		lanes := dialLanes(ctx, sock.Transport, addr, tlsConf, key, cfg.Lanes)
+		cfg.Log.Debug("lanes", "want", cfg.Lanes-1, "got", len(lanes))
+		for _, l := range lanes {
+			sess.lanes <- l
+		}
+	}
+	close(sess.lanes)
 	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: addr, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }

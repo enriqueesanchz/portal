@@ -104,7 +104,7 @@ func (t *tunnel) listen(ctx context.Context, f Forward) error {
 }
 
 func (t *tunnel) forwardTCP(ctx context.Context, c *net.TCPConn, target Target) {
-	s, err := t.conn.OpenStreamSync(ctx)
+	s, err := t.pick().OpenStreamSync(ctx)
 	if err != nil {
 		c.Close()
 		return

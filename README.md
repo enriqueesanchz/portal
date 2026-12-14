@@ -73,6 +73,10 @@ portal [flags] TICKET     connect to the peer that printed TICKET
 | `-q, --quiet` | print only the ticket and errors |
 | `-v, --verbose` | log protocol details |
 
+`PORTAL_LANES=N` (joiner side, default 8, max 16) sets how many parallel
+QUIC connections carry the data. This helps a lot on lossy links; `1`
+turns it off. See [DESIGN.md](DESIGN.md#lanes-parallel-connections).
+
 Progress goes to stderr. On a terminal it looks like this, with a spinner
 while a step runs and a live rate during the transfer:
 
