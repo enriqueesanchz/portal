@@ -35,6 +35,25 @@ func laneFlags(n int) byte {
 	return byte(min(max(n, 1), MaxLanes)-1) << laneShift
 }
 
+// agreeLanes settles how many connections the session uses, once the main
+// one is authenticated. With more than one, it returns the key lanes
+// authenticate with and the context they live in: the session's, not the
+// ticket's, so it ends with stopLanes. Otherwise key is nil and Lanes is
+// closed.
+func (s *Session) agreeLanes(ctx context.Context, keys ticket.Keys, ours, peers byte) (key []byte, lctx context.Context, err error) {
+	n := agreedLanes(ours, peers)
+	if n <= 1 {
+		close(s.lanes)
+		return nil, nil, nil
+	}
+	if key, err = laneKey(s.Conn, keys); err != nil {
+		return nil, nil, err
+	}
+	s.maxLanes.Store(int32(n))
+	lctx, s.stopLanes = context.WithCancel(context.WithoutCancel(ctx))
+	return key, lctx, nil
+}
+
 // agreedLanes is how many connections both sides accept.
 func agreedLanes(ours, peers byte) int {
 	return int(min(ours>>laneShift, peers>>laneShift)) + 1
