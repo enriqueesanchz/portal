@@ -12,7 +12,7 @@ internal/ticket         256-bit secret, checksum, HKDF key derivation
 internal/bencode        the bencode subset the DHT needs
 internal/dht            KRPC, iterative lookups, BEP 44 client, storing node
 internal/stun           STUN Binding codec and server
-internal/punch          shared socket, NAT discovery, authenticated probing
+internal/punch          shared socket, NAT discovery, probing, traversal strategies
 internal/portmap        asking the router to forward a port: PCP, NAT-PMP, UPnP
 internal/rendezvous     encrypted candidate records in DHT slots
 internal/connect        Host/Join: STUN → DHT → punching → QUIC → auth
@@ -222,6 +222,11 @@ Both sides probe every candidate of the other at once:
   not just multiples of the measured delta;
 * for a random symmetric peer facing our cone NAT, the **birthday
   attack** (below).
+
+`punch.Choose` picks the extra step from the two NAT kinds and forwarded
+ports alone, so both sides pick matching halves without talking. It is the
+one place that encodes which pairs need what, `Feasible` included, and a
+table test covers every pair.
 
 ### The birthday attack
 

@@ -40,9 +40,6 @@ const (
 	slowInterval  = 400 * time.Millisecond
 	fastPings     = 20
 	tick          = 20 * time.Millisecond
-	sprayWindow   = 512 // predicted ports tried for a symmetric peer
-	sprayPerTick  = 40  // => 2000 pps while spraying, for either kind
-	sprayPeriod   = time.Second
 	maxReflexive  = 32
 	eventsBacklog = 16
 )
@@ -76,20 +73,17 @@ type Prober struct {
 	log    *slog.Logger
 	events chan Event
 
-	mu         sync.Mutex
-	targets    map[targetKey]*target
-	reflexive  int
-	sprayIP    netip.Addr
-	spray      []uint16 // ports of sprayIP to probe
-	sprayPos   int
-	sprayStart time.Time
-	bday       *birthday // hard side of the birthday attack, until a socket wins
-	promoted   *Socket   // the birthday socket that won
-	onPromote  func(*Socket)
-	validated  map[netip.AddrPort]bool
-	changed    chan struct{} // closed and replaced when validated grows
-	burned     bool
-	stopped    bool
+	mu        sync.Mutex
+	targets   map[targetKey]*target
+	reflexive int
+	spray     *spray    // SprayPredicted, SprayRandom
+	bday      *birthday // Birthday, until a socket wins
+	promoted  *Socket   // the birthday socket that won
+	onPromote func(*Socket)
+	validated map[netip.AddrPort]bool
+	changed   chan struct{} // closed and replaced when validated grows
+	burned    bool
+	stopped   bool
 }
 
 // NewProber starts answering probes on sock immediately; Run starts sending.
@@ -118,16 +112,8 @@ func (p *Prober) OnPromote(f func(*Socket)) {
 // Events delivers validated paths in the order they were found.
 func (p *Prober) Events() <-chan Event { return p.events }
 
-// AddPeer adds the peer's candidates. If the peer's NAT is symmetric, it
-// also probes the ports that NAT may pick: predicted ones if it allocates
-// them sequentially, or, for random allocation, random ones while the
-// peer opens many sockets (the birthday attack, see birthday.go); we
-// open those sockets when we are the random side.
-//
-// None of that happens when either side has a forwarded port, which works
-// on its own: a spray probe that lands on the port the peer's NAT opened
-// towards our forwarded one would take that flow over, through our NAT's
-// regular mapping, which the peer's NAT filters.
+// AddPeer adds the peer's candidates and carries out our half of the
+// strategy for the pair (see Choose).
 func (p *Prober) AddPeer(self, peer Peer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -137,38 +123,18 @@ func (p *Prober) AddPeer(self, peer Peer) {
 	for _, a := range peer.Addrs {
 		p.addTarget(p.sock, a)
 	}
-	if !peer.NAT.Mapped.IsValid() || peer.Forwarded.IsValid() || self.Forwarded.IsValid() {
-		return
+	s, _ := Choose(self, peer)
+	if s != Direct {
+		p.log.Debug("strategy", "is", s)
 	}
-	switch l, r := self.NAT.Kind, peer.NAT.Kind; {
-	case r == Symmetric:
-		p.sprayIP, p.spray = peer.NAT.Mapped.Addr(), predict(peer.NAT, sprayWindow)
-	case r == SymmetricRandom && l == Cone:
-		p.sprayIP, p.spray = peer.NAT.Mapped.Addr(), randomPorts()
-		p.log.Debug("birthday: probing random ports", "ip", p.sprayIP)
-	case l == SymmetricRandom && r == Cone:
+	switch s {
+	case SprayPredicted:
+		p.spray = newSpray(peer.NAT.Mapped.Addr(), predict(peer.NAT, sprayWindow))
+	case SprayRandom:
+		p.spray = newSpray(peer.NAT.Mapped.Addr(), randomPorts())
+	case Birthday:
 		p.bday = p.openBirthday(via64(p.sock.nat64, peer.NAT.Mapped))
 	}
-}
-
-// predict lists the ports a sequential symmetric NAT is likely to allocate
-// next. Other traffic from the peer's network consumes ports too, so the
-// whole window after the last observed mapping is covered, not just
-// multiples of the measured delta.
-func predict(n NAT, window int) []uint16 {
-	step := 1
-	if n.Delta < 0 {
-		step = -1
-	}
-	out := make([]uint16, 0, window)
-	for i, port := 1, int(n.Mapped.Port()); i <= window; i++ {
-		q := port + i*step
-		if q < 1024 || q > 65535 {
-			break
-		}
-		out = append(out, uint16(q))
-	}
-	return out
 }
 
 func (p *Prober) addTarget(via *Socket, a netip.AddrPort) {
@@ -247,17 +213,7 @@ func (p *Prober) sendDue(now time.Time) bool {
 			t.next = now.Add(slowInterval)
 		}
 	}
-	// One sweep over the predicted ports per sprayPeriod, paced across ticks.
-	if len(p.spray) > 0 {
-		if p.sprayPos >= len(p.spray) && now.Sub(p.sprayStart) >= sprayPeriod {
-			p.sprayPos, p.sprayStart = 0, now
-		}
-		end := min(p.sprayPos+sprayPerTick, len(p.spray))
-		for _, port := range p.spray[p.sprayPos:end] {
-			due = append(due, targetKey{p.sock, via64(p.sock.nat64, netip.AddrPortFrom(p.sprayIP, port))})
-		}
-		p.sprayPos = end
-	}
+	due = p.spray.due(now, p.sock, due)
 	bday, bdayPeer := p.birthdayDue(now)
 	p.mu.Unlock()
 

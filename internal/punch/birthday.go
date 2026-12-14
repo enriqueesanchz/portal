@@ -1,7 +1,6 @@
 package punch
 
 import (
-	"math/rand/v2"
 	"net"
 	"net/netip"
 	"time"
@@ -39,19 +38,7 @@ const (
 type birthday struct {
 	conns []*net.UDPConn
 	peer  netip.AddrPort
-	pos   int
-	start time.Time
-}
-
-// randomPorts returns every port above 1023 in random order: the easy
-// side's pings, so none repeats within a sweep.
-func randomPorts() []uint16 {
-	out := make([]uint16, 0, 65536-1024)
-	for p := 1024; p <= 65535; p++ {
-		out = append(out, uint16(p))
-	}
-	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
-	return out
+	pace  pacer
 }
 
 // openBirthday opens the hard side's sockets, as many as it can, and
@@ -67,6 +54,7 @@ func (p *Prober) openBirthday(peer netip.AddrPort) *birthday {
 		b.conns = append(b.conns, c)
 		go p.birthdayRead(c)
 	}
+	b.pace = pacer{n: len(b.conns), perTick: birthdayPerTick, period: birthdayPeriod}
 	p.log.Debug("birthday: pinging the peer from many sockets", "sockets", len(b.conns), "peer", peer)
 	return b
 }
@@ -78,13 +66,8 @@ func (p *Prober) birthdayDue(now time.Time) ([]*net.UDPConn, netip.AddrPort) {
 	if b == nil {
 		return nil, netip.AddrPort{}
 	}
-	if b.pos >= len(b.conns) && now.Sub(b.start) >= birthdayPeriod {
-		b.pos, b.start = 0, now
-	}
-	end := min(b.pos+birthdayPerTick, len(b.conns))
-	due := b.conns[b.pos:end]
-	b.pos = end
-	return due, b.peer
+	lo, hi := b.pace.next(now)
+	return b.conns[lo:hi], b.peer
 }
 
 // birthdayRead reads one birthday socket until it closes or the peer's

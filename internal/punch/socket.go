@@ -4,7 +4,19 @@
 //
 // STUN, probes and QUIC all share one UDP socket, because a NAT mapping
 // belongs to a socket: the address STUN learns and the hole the probes open
-// are only useful if QUIC later sends from that same socket.
+// are only useful if QUIC later sends from that same socket. (The birthday
+// attack ends on another socket, which then takes over that role.)
+//
+// Files, in the order a session uses them:
+//
+//	socket.go    the shared socket: STUN, probes and QUIC on one port
+//	nat.go       STUN discovery and NAT classification
+//	nat64.go     reaching IPv4 peers from IPv6-only networks
+//	peer.go      the candidates a side publishes
+//	strategy.go  what a pair of NATs needs beyond candidates (Choose)
+//	probe.go     authenticated probing and path validation (Prober)
+//	spray.go     strategies that probe guessed ports
+//	birthday.go  the hard side of the birthday attack: many sockets
 package punch
 
 import (
