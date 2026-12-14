@@ -58,6 +58,8 @@ Flags:
       --dht LIST                   DHT bootstrap nodes, comma-separated (env PORTAL_DHT)
       --port N                     local UDP port (default: random)
       --punch-timeout DURATION     how long hole punching may take (default 20s)
+      --lanes N                    parallel connections, 1 to 16; the lower of both
+                                   sides' values is used (default 8, env PORTAL_LANES)
   -q, --quiet                      print only the ticket and errors
   -v, --verbose                    log protocol details
       --version                    print the version
@@ -96,6 +98,7 @@ type options struct {
 	stun, dht        string
 	port             int
 	punchTimeout     time.Duration
+	lanes            int
 	ticket           string
 }
 
@@ -122,6 +125,14 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.StringVar(&o.dht, "dht", o.dht, "")
 	fs.IntVar(&o.port, "port", 0, "")
 	fs.DurationVar(&o.punchTimeout, "punch-timeout", 0, "")
+	fs.IntVar(&o.lanes, "lanes", defaultLanes, "")
+	if v := os.Getenv("PORTAL_LANES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("PORTAL_LANES: %q is not a number", v)
+		}
+		o.lanes = n
+	}
 
 	// The flag package stops at the first positional argument; the ticket
 	// may come before flags (`portal TICKET -L 2222:22`), so resume after it.
@@ -137,6 +148,9 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 			break
 		}
 		words, args = append(words, fs.Arg(0)), fs.Args()[1:]
+	}
+	if o.lanes < 1 || o.lanes > connect.MaxLanes {
+		return nil, fmt.Errorf("--lanes must be between 1 and %d", connect.MaxLanes)
 	}
 	o.ticket = strings.Join(words, "")
 	if len(words) > 1 {
@@ -279,7 +293,7 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	cfg := connect.Config{
 		STUN: split(o.stun), Store: store, Log: log, Progress: progress(st),
 		Confirm: o.confirm, Prompt: confirmPrompt(st, terminalPrompt()), Port: o.port, PunchTimeout: o.punchTimeout,
-		Lanes: lanes(),
+		Lanes: o.lanes,
 	}
 	if o.keylog != "" {
 		f, err := os.OpenFile(o.keylog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -356,13 +370,7 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	return err
 }
 
-// defaultLanes is how many connections the joiner opens to the host (see
-// connect/lanes.go); PORTAL_LANES overrides it, 1 for a single connection.
+// defaultLanes is how many connections portal uses per session (see
+// connect/lanes.go). Under random loss throughput grows with the count; on
+// clean links it changes nothing.
 const defaultLanes = 8
-
-func lanes() int {
-	if n, err := strconv.Atoi(os.Getenv("PORTAL_LANES")); err == nil && n >= 1 {
-		return n
-	}
-	return defaultLanes
-}

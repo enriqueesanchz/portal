@@ -66,7 +66,7 @@ type Config struct {
 	Port         int           // local UDP port, 0 for any
 	FindTimeout  time.Duration // joiner: how long to look for the host's record
 	PunchTimeout time.Duration // how long probing may take once both records are known
-	Lanes        int           // joiner: connections to use, the main one included (see lanes.go)
+	Lanes        int           // most connections to use, the main one included; 0 or 1 for one (see lanes.go)
 	OnTicket     func(ticket.Ticket)
 }
 
@@ -100,6 +100,7 @@ type Session struct {
 	stopLanes  context.CancelFunc
 	lanesAllow atomic.Bool // host: the main connection is authenticated
 	laneCount  atomic.Int32
+	maxLanes   atomic.Int32 // host: connections agreed on, set before lanesAllow
 }
 
 // Lanes delivers the session's extra connections: the joiner's are all
@@ -204,7 +205,7 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 			case <-authed:
 			case <-time.After(laneTimeout):
 			}
-			if !sess.lanesAllow.Load() || sess.laneCount.Add(1) >= MaxLanes {
+			if !sess.lanesAllow.Load() || int(sess.laneCount.Add(1)) >= int(sess.maxLanes.Load()) {
 				return nil, errors.New("refused")
 			}
 			return &base, nil
@@ -288,17 +289,19 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	if sess.Control, err = conn.AcceptStream(actx); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
-	peerFlags, err := authenticate(ctx, conn, sess.Control, keys, ticket.Host, flagLanes, cfg.Confirm, cfg.Prompt)
+	flags := laneFlags(cfg.Lanes)
+	peerFlags, err := authenticate(ctx, conn, sess.Control, keys, ticket.Host, flags, cfg.Confirm, cfg.Prompt)
 	defer close(authed) // after lanesAllow is set
 	if err != nil {
 		conn.CloseWithError(1, "authentication failed")
 		return nil, err
 	}
-	if peerFlags&flagLanes != 0 {
+	if n := agreedLanes(flags, peerFlags); n > 1 {
 		key, err := laneKey(conn, keys)
 		if err != nil {
 			return nil, err
 		}
+		sess.maxLanes.Store(int32(n))
 		// Lanes live as long as the session, not the ticket.
 		lctx, lcancel := context.WithCancel(context.WithoutCancel(ctx))
 		sess.stopLanes = func() { lcancel(); ln.Close() }
@@ -431,22 +434,19 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	if sess.Control, err = conn.OpenStreamSync(ctx); err != nil {
 		return nil, err
 	}
-	var flags byte
-	if cfg.Lanes > 1 {
-		flags = flagLanes
-	}
+	flags := laneFlags(cfg.Lanes)
 	peerFlags, err := authenticate(ctx, conn, sess.Control, keys, ticket.Join, flags, cfg.Confirm, cfg.Prompt)
 	if err != nil {
 		conn.CloseWithError(1, "authentication failed")
 		return nil, err
 	}
-	if flags&peerFlags&flagLanes != 0 {
+	if n := agreedLanes(flags, peerFlags); n > 1 {
 		key, err := laneKey(conn, keys)
 		if err != nil {
 			return nil, err
 		}
-		lanes := dialLanes(ctx, sock.Transport, addr, tlsConf, key, cfg.Lanes)
-		cfg.Log.Debug("lanes", "want", cfg.Lanes-1, "got", len(lanes))
+		lanes := dialLanes(ctx, sock.Transport, addr, tlsConf, key, n)
+		cfg.Log.Debug("lanes", "want", n-1, "got", len(lanes))
 		for _, l := range lanes {
 			sess.lanes <- l
 		}

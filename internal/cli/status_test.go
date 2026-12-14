@@ -68,6 +68,20 @@ func TestTicketSplitBySpaces(t *testing.T) {
 	}
 }
 
+func TestLanesFlag(t *testing.T) {
+	t.Setenv("PORTAL_LANES", "2")
+	for args, want := range map[string]int{"": 2, "--lanes 1": 1, "--lanes 16": 16, "--lanes 0": -1, "--lanes 17": -1} {
+		o, err := parse(strings.Fields(args), io.Discard)
+		if want < 0 {
+			if err == nil {
+				t.Errorf("%q accepted", args)
+			}
+		} else if err != nil || o.lanes != want {
+			t.Errorf("%q: got %v, %v; want %d", args, o, err, want)
+		}
+	}
+}
+
 func TestTruncateKeepsEscapes(t *testing.T) {
 	line := "\x1b[36m⠋\x1b[0m Sending your address · Opening"
 	if got := truncate(line, 9); got != "\x1b[36m⠋\x1b[0m Sending\x1b[0m" {

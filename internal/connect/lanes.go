@@ -26,9 +26,26 @@ import (
 const MaxLanes = 16
 
 const (
-	flagLanes   = 1 << 1 // in the hello: we can use lanes
+	flagLanes   = 1 << 1 // in the hello: we can use lanes, as many as the high bits say
+	laneShift   = 4      // the hello's top 4 bits carry our lane count minus one
 	laneTimeout = 5 * time.Second
 )
+
+// laneFlags advertises n lanes in the hello's flags.
+func laneFlags(n int) byte {
+	if n <= 1 {
+		return 0
+	}
+	return flagLanes | byte(min(n, MaxLanes)-1)<<laneShift
+}
+
+// agreedLanes is how many connections both sides accept.
+func agreedLanes(ours, peers byte) int {
+	if ours&peers&flagLanes == 0 {
+		return 1
+	}
+	return int(min(ours>>laneShift, peers>>laneShift)) + 1
+}
 
 // laneKey authenticates lanes: it needs the ticket and the main connection's
 // TLS exporter, so only the peer we already authenticated can add lanes.

@@ -70,7 +70,7 @@ func TestPipeBothWays(t *testing.T) {
 }
 
 func testPipe(t *testing.T, lanes int) {
-	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{Lanes: lanes})
+	host, join, herr, jerr := pair(t, connect.Config{Lanes: connect.MaxLanes}, connect.Config{Lanes: lanes})
 	if herr != nil || jerr != nil {
 		t.Fatalf("connect: host %v, join %v", herr, jerr)
 	}
@@ -117,7 +117,7 @@ func TestConfirm(t *testing.T) {
 }
 
 func TestForwardTCPAndUDP(t *testing.T) {
-	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{Lanes: 3})
+	host, join, herr, jerr := pair(t, connect.Config{Lanes: 3}, connect.Config{Lanes: 8})
 	if herr != nil || jerr != nil {
 		t.Fatalf("connect: host %v, join %v", herr, jerr)
 	}

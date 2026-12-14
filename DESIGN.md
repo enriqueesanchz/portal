@@ -252,21 +252,23 @@ busy links) one connection is stuck far below the link rate. Kernel TCP
 (CUBIC) recovers faster, and tools like croc open several TCP streams.
 
 Throughput under random loss grows about linearly with the number of
-independent controllers. So the joiner opens `PORTAL_LANES` (default 8,
+independent controllers. So the joiner opens up to `--lanes` (default 8,
 max 16) QUIC connections in total, called *lanes*, from the same socket to
 the same punched address. They need no new hole punching: the NAT mapping
 is the same 5-tuple, and QUIC tells them apart by connection ID.
 
 * **Negotiation**: the auth message's `flags` byte carries "lanes
-  supported". Both sides must set it, and the MAC covers it.
+  supported" and, in its top 4 bits, the side's `--lanes` minus one. The
+  smaller count wins, so either side can limit or refuse lanes. The MAC
+  covers the byte.
 * **Authentication**: each lane proves it belongs to this session with
   `HMAC(laneKey, "LANE" ‖ role ‖ lane exporter)`, where `laneKey =
   HMAC(auth key, "portal/v1/lanes" ‖ main exporter)`. Knowing the ticket
   isn't enough; a lane must also be tied to the live session.
 * **Admission**: the ticket is already burned, so the host admits further
   connections only from the main connection's address, only after that
-  connection authenticated (`GetConfigForClient` waits for that), and at
-  most 16. A lane that fails authentication is closed and changes nothing
+  connection authenticated (`GetConfigForClient` waits for that), and no
+  more than were agreed. A lane that fails authentication is closed and changes nothing
   else.
 * **Pipe striping**: with several connections the pipe opens one stream per
   connection and sends frames `seq(8) len(4) data` of up to 128 KiB. Each
@@ -286,7 +288,7 @@ Trade-off: on a shared bottleneck, eight Reno lanes take about as much as
 two CUBIC TCP flows, comparable to multi-stream transfer tools. The default
 is 8 because the bench shows the lossy transfer clearly faster than with 4
 and no cost on clean links, where encryption and copying on the CPU are
-the limit. `PORTAL_LANES=1` turns them off.
+the limit. `--lanes 1` on either side turns them off.
 
 Measuring this needs care. netem drops whole GSO/TSO batches, which looks
 like burst loss and penalizes every tool unfairly, so the lossy bench
