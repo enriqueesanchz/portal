@@ -2,7 +2,8 @@
 # Compares portal with similar tools on the topology in compose.yaml.
 #   run.sh [SECTION...]   pipe, file, forward, nat (default: all)
 # Environment: REPS (default 3) runs per measurement, median reported;
-# SCENARIOS to pick network scenarios (see below).
+# SCENARIOS and TOOLS to pick network scenarios (see below) and tools;
+# PORTAL_LANES is passed on to portal.
 #
 # Every tool runs its default transport with self-hosted servers, so nothing
 # leaves the machine. Results go to out/results.tsv and out/report.md.
@@ -12,10 +13,11 @@ cd "$(dirname "$0")"
 mkdir -p out
 
 REPS=${REPS:-3}
+TOOLS=${TOOLS:-}
 SCENARIOS=${SCENARIOS:-"direct nat wan lossy"}
 GiB=1073741824
-FILE_MB=512
-PIPE_N=16 # pipe size in 64 MiB chunks
+FILE_MB=${FILE_MB:-512}
+PIPE_N=${PIPE_N:-16} # pipe size in 64 MiB chunks
 
 # Scenario: which pair of hosts, and what netem adds to the egress of A (the
 # data direction) and of B (acks and requests); netem only shapes what leaves
@@ -32,7 +34,13 @@ declare -A ABOUT=([direct]="public hosts, no added latency: CPU-bound"
 RELAYS="derp iroh croc wormhole"
 
 dc() { docker compose "$@"; }
-sh_in() { dc exec -T "$1" sh -c "$2"; }
+# Tools run through dx, which adds the scenario's environment (XENV).
+XENV=()
+[ -n "${PORTAL_LANES:-}" ] && XENV+=(-e "PORTAL_LANES=$PORTAL_LANES")
+BASE_XENV=("${XENV[@]}")
+dx() { docker compose exec "${XENV[@]}" "$@"; }
+sh_in() { dx -T "$1" sh -c "$2"; }
+want() { [ -z "$TOOLS" ] || [[ " $TOOLS " == *" $1 "* ]]; }
 now() { date +%s.%N; }
 results=out/results.tsv
 
@@ -63,6 +71,18 @@ scenario() {
 	local s=$1 b h
 	b=${PAIR[$s]#* }
 	A=${PAIR[$s]% *} B=$b
+	# netem drops what it is given whole: a TSO/GSO batch of up to 64
+	# packets. Real links lose single packets, so with loss every sender
+	# (kernel TCP, quic-go, Tailcat's data plane) sends packet by packet.
+	local off=on
+	XENV=("${BASE_XENV[@]}")
+	if [[ "${LINK_A[$s]:-}" == *loss* ]]; then
+		off=off
+		XENV+=(-e QUIC_GO_DISABLE_GSO=true -e TS_DEBUG_DISABLE_UDP_GSO=true)
+	fi
+	for h in nat_a nat_b pub_a pub_b peer_a peer_b; do
+		sh_in $h "for d in \$(ls /sys/class/net | grep -v lo); do ethtool -K \$d tso $off gso $off 2>/dev/null; done; true"
+	done
 	for h in nat_a nat_b pub_a pub_b; do shape $h; done
 	shape "$A" ${LINK_A[$s]:-}
 	shape "$B" ${LINK_B[$s]:-}
@@ -107,22 +127,22 @@ pipe_once() {
 	clean
 	case $tool in
 	portal)
-		dc exec -d "$A" sh -c "$(src $PIPE_N) | portal 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "$(src $PIPE_N) | portal 2> /tmp/lerr > /dev/null"
 		code=$(wait_code "$A" '^[a-z2-7]{56}$') || return
 		t0=$(now)
 		out=$(sh_in "$B" "timeout 300 portal $code < /dev/null 2>/dev/null | python3 /bench/rx.py") ;;
 	dumbpipe)
-		dc exec -d "$A" sh -c "$(src $PIPE_N) | dumbpipe listen 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "$(src $PIPE_N) | dumbpipe listen 2> /tmp/lerr > /dev/null"
 		code=$(wait_code "$A" 'endpoint[a-z0-9]{20,}') || return
 		t0=$(now)
 		out=$(sh_in "$B" "timeout 300 dumbpipe connect $code < /dev/null 2>/dev/null | python3 /bench/rx.py") ;;
 	croc)
-		dc exec -d "$A" sh -c "$(src $PIPE_N) | CROC_SECRET=bench-pipe-code croc send 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "$(src $PIPE_N) | CROC_SECRET=bench-pipe-code croc send 2> /tmp/lerr > /dev/null"
 		wait_code "$A" 'On the other computer' >/dev/null || return
 		t0=$(now)
 		out=$(sh_in "$B" "cd /data/rx && CROC_SECRET=bench-pipe-code timeout 300 croc --yes --stdout 2>/dev/null | python3 /bench/rx.py") ;;
 	tailcat) # the listener receives
-		dc exec -d "$B" sh -c "tailcat 2> /tmp/lerr | python3 /bench/rx.py > /tmp/rx"
+		dx -d "$B" sh -c "tailcat 2> /tmp/lerr | python3 /bench/rx.py > /tmp/rx"
 		code=$(wait_code "$B" 'tc[A-Za-z0-9_-]{20,}') || return
 		t0=$(now)
 		sh_in "$A" "$(src $PIPE_N) | timeout 300 tailcat $code" >/dev/null 2>&1
@@ -136,6 +156,7 @@ pipe_once() {
 pipe() {
 	local s=$1 tool runs
 	for tool in portal tailcat croc dumbpipe; do
+		want $tool || continue
 		[ $tool = dumbpipe ] && [ "$A" != pub_a ] && { record pipe "$s" $tool MBps n/a; continue; }
 		runs=$(for _ in $(seq $REPS); do pipe_once $tool; done)
 		record pipe "$s" $tool setup_s "$(awk '{print $1}' <<<"$runs" | median)"
@@ -156,29 +177,29 @@ file_once() {
 		test -s /data/$f || ($(src $((FILE_MB / 64)))) > /data/$f"
 	case $tool in
 	portal)
-		dc exec -d "$A" sh -c "portal < /data/$f 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "portal < /data/$f 2> /tmp/lerr > /dev/null"
 		code=$(wait_code "$A" '^[a-z2-7]{56}$') || return
 		t0=$(now)
 		sh_in "$B" "timeout 300 portal $code < /dev/null > /data/rx/f 2>/dev/null" ;;
 	croc)
-		dc exec -d "$A" sh -c "cd /data && CROC_SECRET=bench-file-code croc send $f 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "cd /data && CROC_SECRET=bench-file-code croc send $f 2> /tmp/lerr > /dev/null"
 		wait_code "$A" 'On the other computer' >/dev/null || return
 		t0=$(now)
 		sh_in "$B" "cd /data/rx && CROC_SECRET=bench-file-code timeout 300 croc --yes --overwrite >/dev/null 2>&1" ;;
 	wormhole)
 		local W='wormhole --relay-url ws://203.0.113.14:4000/v1 --transit-helper tcp:203.0.113.14:4001'
-		dc exec -d "$A" sh -c "cd /data && $W send --code 7-bench-file $f 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "cd /data && $W send --code 7-bench-file $f 2> /tmp/lerr > /dev/null"
 		wait_code "$A" 'Wormhole code is' >/dev/null || return
 		t0=$(now)
 		sh_in "$B" "cd /data/rx && timeout 300 $W receive --accept-file 7-bench-file >/dev/null 2>&1" ;;
 	sendme)
-		dc exec -d "$A" sh -c "cd /data && sendme send --relay http://203.0.113.12:3340 --no-progress $f 2> /tmp/lerr > /tmp/lerr2; true"
+		dx -d "$A" sh -c "cd /data && sendme send --relay http://203.0.113.12:3340 --no-progress $f 2> /tmp/lerr > /tmp/lerr2; true"
 		for _ in $(seq 1 300); do code=$(sh_in "$A" "grep -ohE 'blob[a-z0-9]{20,}' /tmp/lerr /tmp/lerr2 | head -1") && [ -n "$code" ] && break; sleep 0.1; done
 		[ -n "$code" ] || return
 		t0=$(now)
 		sh_in "$B" "cd /data/rx && timeout 300 sendme receive --relay http://203.0.113.12:3340 --no-progress $code >/dev/null 2>&1" ;;
 	tailcat) # the listener receives
-		dc exec -d "$B" sh -c "tailcat recv /data/rx 2> /tmp/lerr > /dev/null"
+		dx -d "$B" sh -c "tailcat recv /data/rx 2> /tmp/lerr > /dev/null"
 		code=$(wait_code "$B" 'tc[A-Za-z0-9_-]{20,}') || return
 		t0=$(now)
 		sh_in "$A" "timeout 300 tailcat cp /data/$f $code: >/dev/null 2>&1" ;;
@@ -196,6 +217,7 @@ file_once() {
 file() {
 	local s=$1 tool runs
 	for tool in portal tailcat croc wormhole sendme; do
+		want $tool || continue
 		[ $tool = sendme ] && [ "$A" != pub_a ] && { record file "$s" $tool seconds n/a; continue; }
 		runs=$(for _ in $(seq $REPS); do file_once $tool; done)
 		record file "$s" $tool seconds "$(median <<<"$runs")"
@@ -214,20 +236,20 @@ forward_up() { # forward_up TOOL: tunnel A's 5201 and 5007 to B's 15201, 15007
 		sh_in "$B" "socat TCP-LISTEN:15201,fork,reuseaddr TCP:${AIP}:5201 >/dev/null 2>&1 &
 			socat TCP-LISTEN:15007,fork,reuseaddr TCP:${AIP}:5007 >/dev/null 2>&1 &" ;;
 	portal)
-		dc exec -d "$A" sh -c "portal -x 5201 -x 5007 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "portal -x 5201 -x 5007 2> /tmp/lerr > /dev/null"
 		code=$(wait_code "$A" '^[a-z2-7]{56}$') || return
-		dc exec -d "$B" sh -c "portal $code -L 15201:5201 -L 15007:5007 > /dev/null 2>&1" ;;
+		dx -d "$B" sh -c "portal $code -L 15201:5201 -L 15007:5007 > /dev/null 2>&1" ;;
 	tailcat)
-		dc exec -d "$A" sh -c "tailcat serve 5201,5007 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "tailcat serve 5201,5007 2> /tmp/lerr > /dev/null"
 		code=$(wait_code "$A" 'tc[A-Za-z0-9_-]{20,}') || return
-		dc exec -d "$B" sh -c "tailcat forward $code 15201:5201 15007:5007 > /dev/null 2>&1" ;;
+		dx -d "$B" sh -c "tailcat forward $code 15201:5201 15007:5007 > /dev/null 2>&1" ;;
 	dumbpipe)
-		dc exec -d "$A" sh -c "dumbpipe listen-tcp --host 127.0.0.1:5201 2> /tmp/lerr > /dev/null"
+		dx -d "$A" sh -c "dumbpipe listen-tcp --host 127.0.0.1:5201 2> /tmp/lerr > /dev/null"
 		code=$(wait_code "$A" 'endpoint[a-z0-9]{20,}') || return
-		dc exec -d "$B" sh -c "dumbpipe connect-tcp --addr 127.0.0.1:15201 $code > /dev/null 2>&1"
-		dc exec -d "$A" sh -c "dumbpipe listen-tcp --host 127.0.0.1:5007 2> /tmp/lerr2 > /dev/null"
+		dx -d "$B" sh -c "dumbpipe connect-tcp --addr 127.0.0.1:15201 $code > /dev/null 2>&1"
+		dx -d "$A" sh -c "dumbpipe listen-tcp --host 127.0.0.1:5007 2> /tmp/lerr2 > /dev/null"
 		for _ in $(seq 1 300); do code=$(sh_in "$A" "grep -oE 'endpoint[a-z0-9]{20,}' /tmp/lerr2") && [ -n "$code" ] && break; sleep 0.1; done
-		dc exec -d "$B" sh -c "dumbpipe connect-tcp --addr 127.0.0.1:15007 $code > /dev/null 2>&1" ;;
+		dx -d "$B" sh -c "dumbpipe connect-tcp --addr 127.0.0.1:15007 $code > /dev/null 2>&1" ;;
 	esac
 	# Ready once a round trip works (the tunnel may still be connecting).
 	for _ in $(seq 1 300); do
@@ -241,6 +263,7 @@ forward() {
 	local s=$1 tool mbps rr
 	AIP=$(sh_in "$A" "ip -o -4 addr | awk '/203\\.0\\.113/ {sub(/\\/.*/, \"\", \$4); print \$4}'")
 	for tool in tcp portal tailcat dumbpipe; do
+		want $tool || continue
 		{ [ $tool = tcp ] || [ $tool = dumbpipe ]; } && [ "$A" != pub_a ] && { record forward "$s" $tool MBps n/a; continue; }
 		clean
 		forward_up $tool || { echo "  forward $tool: tunnel did not come up" >&2; record forward "$s" $tool MBps fail; continue; }
@@ -288,6 +311,7 @@ nat() {
 		for r in nat_a nat_b pub_a pub_b $RELAYS; do shape $r; done
 		row=""
 		for tool in portal tailcat croc wormhole; do
+			want $tool || continue
 			r=$(nat_path $tool)
 			record nat "$p" $tool path "$r"
 			row+="$tool=$r "
@@ -324,10 +348,10 @@ def table(title, sec, metric, tools):
         if t in d[(sec, metric)]:
             print(f"| {t} | " + " | ".join(d[(sec, metric)][t].get(s, "") for s in scen) + " |")
     print()
-table("Pipe: 1 GiB stdin to stdout, MB/s (higher is better)", "pipe", "MBps", ["portal", "tailcat", "croc", "dumbpipe"])
+table("Pipe: stdin to stdout, MB/s (higher is better)", "pipe", "MBps", ["portal", "tailcat", "croc", "dumbpipe"])
 table("Pipe: end to end, seconds from starting the second side (lower is better)", "pipe", "total_s", ["portal", "tailcat", "croc", "dumbpipe"])
 table("Pipe: setup, seconds until the first byte (lower is better)", "pipe", "setup_s", ["portal", "tailcat", "croc", "dumbpipe"])
-table("File: 512 MiB end to end, seconds (lower is better)", "file", "seconds", ["portal", "tailcat", "croc", "wormhole", "sendme"])
+table("File: end to end, seconds (lower is better)", "file", "seconds", ["portal", "tailcat", "croc", "wormhole", "sendme"])
 table("Forwarded TCP port: iperf3 MB/s (higher is better)", "forward", "MBps", ["tcp", "portal", "tailcat", "dumbpipe"])
 table("Forwarded TCP port: request round trip, median ms (lower is better)", "forward", "rtt_ms", ["tcp", "portal", "tailcat", "dumbpipe"])
 if ("nat", "path") in d:
