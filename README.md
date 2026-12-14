@@ -204,7 +204,9 @@ B$ portal <ticket> | zstd -d | tar x
    DHT.
 3. **Probing.** Both sides probe all candidates at once with packets
    authenticated by the ticket, so strangers get no answer. The first path
-   that works both ways wins; symmetric NATs get a spray of predicted ports.
+   that works both ways wins. Symmetric NATs get a spray of predicted ports,
+   or, for random ports, the birthday attack: hundreds of sockets on one
+   side meet a random-port spray from the other.
 4. **QUIC.** The tunnel runs over that same path: TLS 1.3, then both sides
    prove they know the ticket.
 

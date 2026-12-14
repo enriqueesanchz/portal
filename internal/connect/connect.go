@@ -331,10 +331,45 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	if err != nil {
 		return nil, err
 	}
+	// The peer's handshake arrives on our socket, or on the birthday socket
+	// it reached (see punch/birthday.go), so we listen on both.
+	type acceptResult struct {
+		conn *quic.Conn
+		ln   *quic.Listener
+	}
+	accepted := make(chan acceptResult, 2)
+	acceptErr := make(chan error, 2)
+	accept := func(ln *quic.Listener) {
+		c, err := ln.Accept(ctx)
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- acceptResult{c, ln}
+	}
+	var lnMu sync.Mutex
+	listeners := []*quic.Listener{ln}
+	prober.OnPromote(func(s *punch.Socket) {
+		l, err := s.Transport.Listen(tlsConf, qconf)
+		if err != nil {
+			cfg.Log.Debug("listening on the birthday socket", "err", err)
+			return
+		}
+		lnMu.Lock()
+		listeners = append(listeners, l)
+		lnMu.Unlock()
+		go accept(l)
+	})
 	keepListening := false
 	defer func() {
-		if !keepListening {
-			ln.Close() // established connections survive; later attempts are refused
+		lnMu.Lock()
+		defer lnMu.Unlock()
+		for _, l := range listeners {
+			// Established connections survive; later attempts are refused.
+			// Lanes arrive where the main connection did.
+			if !keepListening || l != ln {
+				l.Close()
+			}
 		}
 	}()
 
@@ -362,20 +397,15 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 		}
 	}()
 
-	accepted := make(chan *quic.Conn, 1)
-	acceptErr := make(chan error, 1)
-	go func() {
-		c, err := ln.Accept(ctx)
-		if err != nil {
-			acceptErr <- err
-			return
-		}
-		accepted <- c
-	}()
+	go accept(ln)
 
 	var conn *quic.Conn
 	select {
-	case conn = <-accepted:
+	case a := <-accepted:
+		conn = a.conn
+		lnMu.Lock()
+		ln = a.ln
+		lnMu.Unlock()
 	case err := <-failed:
 		return nil, err
 	case err := <-acceptErr:
@@ -508,6 +538,7 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	// the first probe: a host whose NAT must send first can't reach us
 	// before then, and publishing may take seconds.
 	var addr netip.AddrPort
+	tr := sock.Transport // or the birthday socket that found the path
 	var expired <-chan time.Time
 	var pubErr error
 	published := answered // nil once received, so it isn't selected again
@@ -518,6 +549,9 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 				return nil, ErrBurned
 			}
 			addr = ev.Addr
+			if ev.Sock != nil {
+				tr = ev.Sock.Transport
+			}
 		case pubErr = <-published:
 			published, expired = nil, time.After(cfg.PunchTimeout)
 		case <-expired:
@@ -539,7 +573,7 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	if err != nil {
 		return nil, err
 	}
-	conn, err := sock.Transport.Dial(ctx, net.UDPAddrFromAddrPort(addr), tlsConf, quicConfig())
+	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(addr), tlsConf, quicConfig())
 	if err != nil {
 		return nil, fmt.Errorf("QUIC handshake with %s: %w", addr, err)
 	}
@@ -562,7 +596,7 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 		lctx, lcancel := context.WithCancel(context.WithoutCancel(ctx))
 		sess.stopLanes = lcancel
 		go func() {
-			got := dialLanes(lctx, sock.Transport, addr, tlsConf, key, n, sess.lanes)
+			got := dialLanes(lctx, tr, addr, tlsConf, key, n, sess.lanes)
 			cfg.Log.Debug("lanes", "want", n-1, "got", got)
 			close(sess.lanes)
 		}()

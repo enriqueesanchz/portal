@@ -37,6 +37,8 @@ responses (magic cookie) and probes (first byte `0x2A`).
 
 The DHT uses a *separate* socket: its traffic has nothing to do with the
 path, and keeping it apart means DHT replies never compete with probes.
+The birthday attack (see Hole punching) is the one exception on the path:
+it ends on another socket, which then takes the shared socket's role.
 
 ## Tickets and keys
 
@@ -171,8 +173,7 @@ so this matters most for laptops on IPv6-only Wi-Fi.
 While STUN runs, `portmap.Map` asks the router to forward a public UDP port
 to the shared socket. A forwarded port takes packets from any address and
 port, so it turns either side into the easiest NAT there is, and makes
-the two pairs hole punching alone can't solve work: symmetric ↔ symmetric,
-and random symmetric ↔ port-restricted cone.
+the one pair hole punching alone can't solve work: symmetric ↔ symmetric.
 
 * **Protocols.** PCP (RFC 6887) and NAT-PMP (RFC 6886) share port 5351 on
   the default gateway; PCP goes first, and a NAT-PMP-only router answers
@@ -198,7 +199,7 @@ and random symmetric ↔ port-restricted cone.
 * **The record** carries the forwarded address in a field of its own, so
   the peer knows the pair is feasible, and in the candidate list.
 * **No spray with a forward.** If either side has a forwarded port, the
-  sequential-port spray is skipped. Our spray probe to the exact port the
+  port spray and the birthday attack are skipped. Our spray probe to the exact port the
   peer's NAT opened towards our forwarded port would create a regular
   outbound flow on our NAT first, and the peer's inbound packet to the
   forward would then clash with it in conntrack and be dropped.
@@ -218,7 +219,45 @@ Both sides probe every candidate of the other at once:
 * for a sequential symmetric peer, a **spray** of the 512 ports after its
   last observed mapping, swept once a second at ≤2000 packets/s. Other flows
   from the peer's network consume ports too, so the whole window is covered,
-  not just multiples of the measured delta.
+  not just multiples of the measured delta;
+* for a random symmetric peer facing our cone NAT, the **birthday
+  attack** (below).
+
+### The birthday attack
+
+A random symmetric NAT facing a port-restricted cone defeats everything
+above. The symmetric ("hard") side's NAT picks a new random port for each
+destination, and the cone ("easy") side's NAT only lets in packets from
+addresses it has sent to, so each side would have to guess one port in
+64k. The way out is to have many guesses meet, as in the birthday
+paradox:
+
+* The hard side opens 256 extra sockets and pings the easy side's public
+  address from each, once a second. Its NAT opens 256 random ports, each
+  taking packets from that address. The easy side's NAT drops the pings;
+  they only open the ports.
+* The easy side pings the hard side's public IP on every port from 1024
+  up, in random order, at 2000 packets/s. Each ping opens its own NAT
+  towards that port, and lands on one of the 256 with probability
+  256/64512. Missing them all takes (1 − 256/64512)ⁿ: 2% after 1000
+  pings, 0.03% after 2000, about a second.
+* The socket hit first answers. The easy side's NAT lets the pong in,
+  since it has just pinged that address, and the hard side pings back
+  from the same socket: the path is validated both ways as usual.
+
+That path starts from the winning socket, not the shared one, so "one
+socket for everything" bends here. The winner's reader hands it to a new
+`quic.Transport` (`Socket.adopt`), with a probe handler of its own, and the
+other 255 sockets close. The prober reports which socket a path is on
+(`Event.Sock`). A joiner dials from it, and a host starts listening on it
+before answering the probe that reached it, so the joiner's handshake,
+which follows the pong, finds a listener.
+
+Both sides decide alone, from the two NAT kinds in the records: the
+random symmetric side opens sockets if the other side is a cone, and the
+cone side sprays a random symmetric peer. Either half alone is harmless,
+so a peer that guesses differently (a cone joiner doesn't wait to learn
+whether its router forwards a port) only wastes packets.
 
 ### Probe authentication
 
@@ -239,10 +278,9 @@ candidate can work without a relay. `punch.Feasible` rejects that
 immediately, on both sides (the joiner still publishes its record before
 giving up, so the host learns why).
 
-A random symmetric NAT facing a port-restricted cone is *not* rejected up
-front, because we can't measure filtering. Without a forwarded port it
-fails after `--punch-timeout`: the cone side would have to guess one port
-in 64k.
+Every other pair is tried. Sequential symmetric ↔ random symmetric isn't
+helped by the birthday attack: neither side has the one stable address
+the other's pings need to aim at.
 
 ## One attempt per ticket
 

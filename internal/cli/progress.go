@@ -31,11 +31,8 @@ func progress(s *status) func(connect.Event) {
 			// Not a step of its own: it finishes while others run.
 			s.done("Router forwards " + ev.Forwarded.String() + " to us · " + ev.Via)
 		case ev.Step == connect.StepPortmap:
-			switch ev.NAT.Kind {
-			case punch.Symmetric:
+			if ev.NAT.Kind.IsSymmetric() {
 				s.note("  Peers behind symmetric NATs (mobile data, some offices) won't reach you.")
-			case punch.SymmetricRandom:
-				s.note("  Only peers without NAT or behind lenient NATs will reach you.")
 			}
 		case ev.Step == connect.StepPublish && !ev.Done:
 			s.begin(ev.Step, "Publishing to the DHT", nil)

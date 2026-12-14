@@ -35,6 +35,7 @@ type Socket struct {
 
 	mu       sync.Mutex
 	stunWait map[stun.TxID]chan netip.AddrPort
+	children []*Socket // adopted birthday sockets
 	probe    atomic.Pointer[func([]byte, netip.AddrPort)]
 
 	cancel context.CancelFunc
@@ -47,6 +48,10 @@ func Listen(port int) (*Socket, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newSocket(conn), nil
+}
+
+func newSocket(conn *net.UDPConn) *Socket {
 	conn.SetReadBuffer(socketBuffer)
 	conn.SetWriteBuffer(socketBuffer)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -58,14 +63,32 @@ func Listen(port int) (*Socket, error) {
 		done:      make(chan struct{}),
 	}
 	go s.demux(ctx)
-	return s, nil
+	return s
+}
+
+// adopt turns one of the birthday sockets into a full Socket, closed along
+// with s. Its own reader must have stopped: QUIC reads from it from now on.
+func (s *Socket) adopt(conn *net.UDPConn) *Socket {
+	c := newSocket(conn)
+	c.nat64 = s.nat64
+	s.mu.Lock()
+	s.children = append(s.children, c)
+	s.mu.Unlock()
+	return c
 }
 
 // Port returns the local UDP port.
 func (s *Socket) Port() uint16 { return uint16(s.conn.LocalAddr().(*net.UDPAddr).Port) }
 
-// Close closes the transport and every QUIC connection on it.
+// Close closes the transport and every QUIC connection on it, adopted
+// sockets included.
 func (s *Socket) Close() error {
+	s.mu.Lock()
+	children := s.children
+	s.mu.Unlock()
+	for _, c := range children {
+		c.Close()
+	}
 	s.cancel()
 	err := s.Transport.Close()
 	<-s.done

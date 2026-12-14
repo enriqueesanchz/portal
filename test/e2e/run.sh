@@ -84,9 +84,6 @@ transfer() {
 expected() { # expected NAT_A NAT_B
 	case "$1/$2" in
 	symmetric*/symmetric*) echo 4 ;;
-	# One mapping on the symmetric side, a port filter on the other:
-	# guessing 1 port in 64k is hopeless without a relay.
-	symmetric-random/port-restricted | port-restricted/symmetric-random) echo 4 ;;
 	*) echo ok ;;
 	esac
 }
