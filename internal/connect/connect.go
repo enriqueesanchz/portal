@@ -106,13 +106,14 @@ type Session struct {
 	lanesAllow atomic.Bool // host: the main connection is authenticated
 	laneCount  atomic.Int32
 	maxLanes   atomic.Int32 // connections agreed on; on the host set before lanesAllow
+	striped    bool         // both sides stripe the pipe
 }
 
-// Lanes delivers the session's extra connections as they come up, or is
-// nil if the peers agreed on a single connection. The joiner's channel is
-// closed once it dialed them all; the host's never is.
+// Lanes delivers the session's extra connections as they come up, and is
+// closed once there will be no more (never on a host that accepts lanes).
+// It is nil if the peer is an older portal that doesn't stripe the pipe.
 func (s *Session) Lanes() <-chan *quic.Conn {
-	if s.maxLanes.Load() <= 1 {
+	if !s.striped {
 		return nil
 	}
 	return s.lanes
@@ -318,7 +319,10 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 		keepListening = true
 		sess.lanesAllow.Store(true)
 		go acceptLanes(lctx, ln, key, sess.lanes)
+	} else {
+		close(sess.lanes)
 	}
+	sess.striped = flags&peerFlags&flagLanes != 0
 	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: remote, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }
@@ -466,6 +470,7 @@ func Join(ctx context.Context, cfg Config, t ticket.Ticket) (_ *Session, err err
 	} else {
 		close(sess.lanes)
 	}
+	sess.striped = flags&peerFlags&flagLanes != 0
 	cfg.Progress(Event{Step: StepSecure, Done: true, Addr: addr, RTT: conn.ConnectionStats().SmoothedRTT})
 	return sess, nil
 }

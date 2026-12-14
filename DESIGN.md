@@ -225,8 +225,9 @@ at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
 
 * **Control stream** (opened by the joiner, used for auth first): framed
   messages `type(1) len(2) payload`.
-* **Pipe**: one bidirectional stream, opened by the joiner. Copies use
-  256 KiB pooled buffers; `ReadFrom`/`WriteTo` are hidden so `io.Copy`
+* **Pipe**: striped over unidirectional streams (see Lanes), or one
+  bidirectional stream opened by the joiner when the peer is an older
+  portal. Copies use 256 KiB pooled buffers; `ReadFrom`/`WriteTo` are hidden so `io.Copy`
   doesn't fall back to its 32 KiB path.
 * **Shutting down cleanly** is subtle: `CONNECTION_CLOSE` discards
   unacknowledged data. So a side closes the connection only when (1) it
@@ -271,11 +272,13 @@ is the same 5-tuple, and QUIC tells them apart by connection ID.
 * **Admission**: the ticket is already burned, so the host admits further
   connections only from the main connection's address, only after that
   connection authenticated (`GetConfigForClient` waits for that), and no
-  more than were agreed. A lane that fails authentication is closed and changes nothing
-  else.
-* **Pipe striping**: when lanes were agreed the pipe is a set of streams,
-  one per connection, carrying frames `seq(8) len(4) data` of up to
-  128 KiB. Data starts on the main connection's stream right away; each
+  more than were agreed. A lane that fails authentication is closed and
+  changes nothing else.
+* **Pipe striping**: the pipe is a set of unidirectional streams, one per
+  connection and direction, carrying frames `seq(8) len(4) data` of up to
+  128 KiB. Each side opens its own streams, so the host sends as soon as it
+  has authenticated the joiner instead of waiting a round trip for the
+  joiner's stream. Data starts on the main connection's stream right away; each
   lane adds its stream once it's up, so lanes don't delay the first byte.
   At the end of input every stream gets an end frame (`seq` = number of
   chunks, `len` 0), so the receiver never needs to know how many streams

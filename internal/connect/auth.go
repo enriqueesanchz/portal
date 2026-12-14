@@ -53,7 +53,7 @@ func quicConfig() *quic.Config {
 		MaxStreamReceiveWindow:     32 << 20,
 		MaxConnectionReceiveWindow: 64 << 20,
 		MaxIncomingStreams:         1 << 12,
-		MaxIncomingUniStreams:      -1,
+		MaxIncomingUniStreams:      4, // the peer's stripe of the pipe (tunnel/stripe.go)
 		EnableDatagrams:            true,
 	}
 }

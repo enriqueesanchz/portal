@@ -12,10 +12,13 @@ import (
 // Striping spreads one byte stream over several QUIC streams, one per lane
 // (connection), and puts it back together in order. Each chunk is framed as
 // seq(8) len(4) data; lanes take the next chunk when they are ready, so
-// faster lanes carry more. Streams join while data flows: the pipe starts on
-// the main connection and each lane adds its stream once it is up. When the
-// input ends, every stream gets an end frame, seq = number of chunks and
-// len 0, then FIN; the receiver is done once it has written that many.
+// faster lanes carry more. Each side sends on unidirectional streams it
+// opens itself, one per connection, so it can start as soon as it is
+// authenticated, without waiting for the peer. Streams join while data
+// flows: the pipe starts on the main connection and each lane adds its
+// stream once it is up. When the input ends, every stream gets an end frame,
+// seq = number of chunks and len 0, then FIN; the receiver is done once it
+// has written that many.
 const (
 	chunkSize = 128 << 10
 	// window bounds how far ahead of the next chunk the receiver buffers:
@@ -41,15 +44,15 @@ type striper struct {
 
 	mu      sync.Mutex
 	cond    sync.Cond
-	streams []*quic.Stream
+	sends   []*quic.SendStream
 	sendErr error
 	sendEnd bool   // input ended: total is set, new streams only get the end frame
 	total   uint64 // chunks sent
 
 	// receiving
+	recvs     []*quic.ReceiveStream
 	next      uint64
 	pending   map[uint64]*[]byte
-	open      int  // streams still being read
 	end       bool // the peer's end frame arrived: peerTotal is set
 	peerTotal uint64
 	err       error // first receive failure; stops everything
@@ -61,18 +64,24 @@ func newStriper(out io.Writer) *striper {
 	return s
 }
 
-// add starts sending and receiving on st. Streams added after the input
-// ended only carry the end frame.
-func (s *striper) add(st *quic.Stream) {
+// addRecv starts reading one of the peer's streams.
+func (s *striper) addRecv(st *quic.ReceiveStream) {
 	s.mu.Lock()
 	if s.err != nil {
 		s.mu.Unlock()
 		st.CancelRead(codeOutputGone)
-		st.CancelWrite(codeOutputGone)
 		return
 	}
-	s.streams = append(s.streams, st)
-	s.open++
+	s.recvs = append(s.recvs, st)
+	s.mu.Unlock()
+	go s.lane(st)
+}
+
+// addSend starts sending on st. Streams added after the input ended only
+// carry the end frame.
+func (s *striper) addSend(st *quic.SendStream) {
+	s.mu.Lock()
+	s.sends = append(s.sends, st)
 	if s.sendEnd {
 		go s.finish(st, s.total)
 	} else {
@@ -83,10 +92,9 @@ func (s *striper) add(st *quic.Stream) {
 		}()
 	}
 	s.mu.Unlock()
-	go s.lane(st)
 }
 
-func (s *striper) send(st *quic.Stream) {
+func (s *striper) send(st *quic.SendStream) {
 	for b := range s.chunks {
 		_, err := st.Write(*b)
 		chunkPool.Put(b)
@@ -108,7 +116,7 @@ func (s *striper) send(st *quic.Stream) {
 }
 
 // finish sends the end frame and FIN.
-func (s *striper) finish(st *quic.Stream, total uint64) {
+func (s *striper) finish(st *quic.SendStream, total uint64) {
 	var end [frameHdr]byte
 	binary.BigEndian.PutUint64(end[:], total)
 	st.Write(end[:])
@@ -153,7 +161,7 @@ func (s *striper) sendAll(in io.Reader) error {
 		err = s.sendErr
 	}
 	if err != nil {
-		for _, st := range s.streams {
+		for _, st := range s.sends {
 			st.CancelWrite(codeOutputGone)
 		}
 	}
@@ -180,15 +188,13 @@ func (s *striper) recvAll() error {
 			s.mu.Lock()
 			if err != nil {
 				s.fail(errOutput{err})
-				for _, st := range s.streams {
+				for _, st := range s.recvs {
 					st.CancelRead(codeOutputGone)
 				}
 				return s.err
 			}
 		case s.end && s.next == s.peerTotal:
 			return nil
-		case s.open == 0:
-			return errShortStripe
 		default:
 			s.cond.Wait()
 		}
@@ -197,8 +203,9 @@ func (s *striper) recvAll() error {
 
 // lane reads one stream's chunks. A chunk more than window ahead waits: the
 // one we need next is then at the head of another lane (each lane's chunks
-// are in order), so this can't deadlock.
-func (s *striper) lane(st *quic.Stream) {
+// are in order), so this can't deadlock. A stream must end with an end
+// frame; a lane whose connection dies fails the whole pipe.
+func (s *striper) lane(st *quic.ReceiveStream) {
 	ended := false
 	for {
 		b := chunkPool.Get().(*[]byte)
@@ -211,7 +218,6 @@ func (s *striper) lane(st *quic.Stream) {
 			} else if !ended {
 				s.fail(errShortStripe)
 			}
-			s.open--
 			s.cond.Broadcast()
 			s.mu.Unlock()
 			return
@@ -230,7 +236,7 @@ func (s *striper) lane(st *quic.Stream) {
 		for seq >= s.next+window && s.err == nil {
 			s.cond.Wait()
 		}
-		if s.err != nil || ended || seq < s.next {
+		if s.err != nil || ended || seq < s.next || (s.end && seq >= s.peerTotal) {
 			if s.err == nil {
 				s.fail(errors.New("striped stream: chunk out of place"))
 			}

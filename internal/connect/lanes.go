@@ -26,17 +26,15 @@ import (
 const MaxLanes = 16
 
 const (
-	flagLanes   = 1 << 1 // in the hello: we can use lanes, as many as the high bits say
+	flagLanes   = 1 << 1 // in the hello: we stripe the pipe, over as many lanes as the high bits say
 	laneShift   = 4      // the hello's top 4 bits carry our lane count minus one
 	laneTimeout = 5 * time.Second
 )
 
-// laneFlags advertises n lanes in the hello's flags.
+// laneFlags advertises n lanes in the hello's flags. flagLanes itself says
+// we stripe the pipe (tunnel/stripe.go), which we do even over one lane.
 func laneFlags(n int) byte {
-	if n <= 1 {
-		return 0
-	}
-	return flagLanes | byte(min(n, MaxLanes)-1)<<laneShift
+	return flagLanes | byte(min(max(n, 1), MaxLanes)-1)<<laneShift
 }
 
 // agreedLanes is how many connections both sides accept.

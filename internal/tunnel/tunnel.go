@@ -34,7 +34,7 @@ const (
 const (
 	streamPipe   = 1
 	streamTCP    = 2
-	streamStripe = 3 // one of the pipe's stripes (stripe.go)
+	streamStripe = 3 // unidirectional: one of the pipe's stripes (stripe.go)
 )
 
 // Control messages: type(1) length(2) payload.
@@ -108,7 +108,14 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 			return err
 		}
 	}
-	if !host {
+	if t.striped {
+		t.striper = newStriper(onlyWriter{t.opts.Output})
+		go t.acceptStripes(connCtx, conn)
+		if err := t.openStripe(ctx, conn); err != nil {
+			return t.closeReason(err)
+		}
+		go t.pipeStriped(t.striper)
+	} else if !host {
 		if err := t.openPipe(ctx); err != nil {
 			return t.closeReason(err)
 		}
@@ -122,9 +129,8 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 					return
 				}
 				t.addLane(connCtx, l)
-				if !host {
-					t.openStripe(connCtx, l)
-				}
+				go t.acceptStripes(connCtx, l)
+				t.openStripe(connCtx, l)
 			case <-connCtx.Done():
 				return
 			}
@@ -193,11 +199,9 @@ func (t *tunnel) closeReason(err error) error {
 	return err
 }
 
-// openPipe opens the pipe: a plain stream, or the first stripe.
+// openPipe opens the pipe as one bidirectional stream, when the peer
+// doesn't stripe.
 func (t *tunnel) openPipe(ctx context.Context) error {
-	if t.striped {
-		return t.openStripe(ctx, t.conn)
-	}
 	s, err := t.conn.OpenStreamSync(ctx)
 	if err != nil {
 		return err
@@ -209,31 +213,32 @@ func (t *tunnel) openPipe(ctx context.Context) error {
 	return nil
 }
 
+// openStripe opens our stripe on c.
 func (t *tunnel) openStripe(ctx context.Context, c *quic.Conn) error {
-	s, err := c.OpenStreamSync(ctx)
+	s, err := c.OpenUniStreamSync(ctx)
 	if err != nil {
 		return err
 	}
 	if _, err := s.Write([]byte{streamStripe}); err != nil {
 		return err
 	}
-	t.addStripe(s)
+	t.striper.addSend(s)
 	return nil
 }
 
-// addStripe adds a stream to the striped pipe; the first one starts it.
-func (t *tunnel) addStripe(s *quic.Stream) {
-	t.lanesMu.Lock()
-	st := t.striper
-	first := st == nil
-	if first {
-		st = newStriper(onlyWriter{t.opts.Output})
-		t.striper = st
-	}
-	t.lanesMu.Unlock()
-	st.add(s)
-	if first {
-		go t.pipeStriped(st)
+// acceptStripes takes the peer's stripes on c.
+func (t *tunnel) acceptStripes(ctx context.Context, c *quic.Conn) {
+	for {
+		s, err := c.AcceptUniStream(ctx)
+		if err != nil {
+			return
+		}
+		var typ [1]byte
+		if _, err := io.ReadFull(s, typ[:]); err != nil || typ[0] != streamStripe || t.striper == nil {
+			s.CancelRead(codeForbidden)
+			continue
+		}
+		t.striper.addRecv(s)
 	}
 }
 
@@ -283,8 +288,6 @@ func (t *tunnel) serveStream(s *quic.Stream) {
 		t.pipe(s)
 	case streamTCP:
 		t.serveTCP(s)
-	case streamStripe:
-		t.addStripe(s)
 	default:
 		s.CancelRead(codeForbidden)
 		s.CancelWrite(codeForbidden)
