@@ -2,3 +2,5 @@
 /portal-*-*
 /portal-infra
 test/e2e/out/
+test/bench/bin/
+test/bench/out/

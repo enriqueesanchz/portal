@@ -19,3 +19,12 @@ FROM alpine:3.22 AS e2e
 RUN apk add --no-cache nftables iproute2 iproute2-tc netcat-openbsd coreutils bash
 COPY --from=build /out/ /usr/local/bin/
 COPY --chmod=755 test/e2e/nat.sh /usr/local/bin/nat.sh
+
+# Image for test/bench: the e2e image plus the tools portal is compared
+# against (fetched by test/bench/tools.sh) and magic-wormhole's servers.
+FROM e2e AS bench
+RUN apk add --no-cache python3 py3-pip iperf3 socat openssh-client && \
+    pip install --no-cache-dir --break-system-packages \
+      magic-wormhole==0.19.2 magic-wormhole-mailbox-server==0.5.1 \
+      magic-wormhole-transit-relay==0.4.0
+COPY test/bench/bin/ /usr/local/bin/

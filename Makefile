@@ -1,7 +1,7 @@
 # Every target runs inside Docker; nothing is installed on the host.
 DEV := UID=$(shell id -u) GID=$(shell id -g) docker compose -f docker/dev.compose.yaml run --rm dev
 
-.PHONY: build test vet bench e2e perf shell tidy down
+.PHONY: build test vet bench e2e perf compare compare-tools shell tidy down
 
 # make build [GOOS=android GOARCH=arm64]: static binary in the repo root,
 # named portal or portal-GOOS-GOARCH when cross-compiling.
@@ -27,5 +27,11 @@ e2e:
 	test/e2e/run.sh
 perf:
 	test/e2e/run.sh perf
+# compare portal with similar tools (test/bench); fetches them first.
+compare-tools:
+	$(DEV) test/bench/tools.sh
+compare: compare-tools
+	test/bench/run.sh
 down:
 	docker compose -f test/e2e/compose.yaml down -v --remove-orphans
+	docker compose -f test/bench/compose.yaml down -v --remove-orphans

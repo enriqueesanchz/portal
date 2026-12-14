@@ -1,0 +1,96 @@
+# Benchmark topology: the e2e one (two LANs behind NAT routers joined by a
+# simulated internet, see test/e2e/compose.yaml) plus the servers the other
+# tools need, all self-hosted so nothing leaves this machine:
+#
+#   peer_a ── lan_a ── nat_a ──┐
+#                              ├── internet ── infra (STUN, DHT), pub_a, pub_b
+#   peer_b ── lan_b ── nat_b ──┘               derp, iroh, croc, wormhole, headscale
+name: portal-bench
+
+x-node: &node
+  image: portal-bench
+  init: true
+  cap_add: [NET_ADMIN]
+  devices: [/dev/net/tun]
+  volumes: [.:/bench:ro, certs:/certs]
+  extra_hosts: [tailcat.dev:203.0.113.11]
+  tmpfs: [/data:size=1300m]
+  environment:
+    PORTAL_STUN: 203.0.113.10:3478,203.0.113.10:3479
+    PORTAL_DHT: 203.0.113.10:6881
+    # Tailcat (and croc's Tailcat transport) use our DERP server over HTTP.
+    TAILCAT_DERPMAP_URL: http://203.0.113.11:8080/derpmap.json
+    TS_DEBUG_USE_DERP_HTTP: "1"
+    CROC_RELAY: 203.0.113.13:9009
+    CROC_PASS: bench
+    CROC_NO_UPDATE_CHECK: "1"
+    HOME: /root
+    SSL_CERT_FILE: /certs/ca.pem
+
+x-net: &net
+  driver_opts:
+    com.docker.network.bridge.enable_ip_masquerade: "false"
+
+volumes:
+  certs:
+
+networks:
+  internet: {<<: *net, ipam: {config: [{subnet: 203.0.113.0/24}]}}
+  lan_a: {<<: *net, ipam: {config: [{subnet: 10.1.0.0/24}]}}
+  lan_b: {<<: *net, ipam: {config: [{subnet: 10.2.0.0/24}]}}
+
+services:
+  infra:
+    <<: *node
+    command: portal-infra
+    networks: {internet: {ipv4_address: 203.0.113.10}}
+  derp:
+    <<: *node
+    command: /bench/relays.sh derp
+    networks: {internet: {ipv4_address: 203.0.113.11}}
+  iroh:
+    <<: *node
+    command: /bench/relays.sh iroh
+    networks: {internet: {ipv4_address: 203.0.113.12}}
+  croc:
+    <<: *node
+    command: /bench/relays.sh croc
+    networks: {internet: {ipv4_address: 203.0.113.13}}
+  wormhole:
+    <<: *node
+    command: /bench/relays.sh wormhole
+    networks: {internet: {ipv4_address: 203.0.113.14}}
+  headscale:
+    <<: *node
+    command: /bench/relays.sh headscale
+    networks: {internet: {ipv4_address: 203.0.113.15}}
+  nat_a:
+    <<: *node
+    command: nat.sh router ${NAT_A:-port-restricted}
+    sysctls: [net.ipv4.ip_forward=1]
+    networks:
+      internet: {ipv4_address: 203.0.113.2}
+      lan_a: {ipv4_address: 10.1.0.2}
+  nat_b:
+    <<: *node
+    command: nat.sh router ${NAT_B:-port-restricted}
+    sysctls: [net.ipv4.ip_forward=1]
+    networks:
+      internet: {ipv4_address: 203.0.113.3}
+      lan_b: {ipv4_address: 10.2.0.2}
+  peer_a:
+    <<: *node
+    command: nat.sh peer 10.1.0.2
+    networks: {lan_a: {ipv4_address: 10.1.0.10}}
+  peer_b:
+    <<: *node
+    command: nat.sh peer 10.2.0.2
+    networks: {lan_b: {ipv4_address: 10.2.0.10}}
+  pub_a:
+    <<: *node
+    command: sleep infinity
+    networks: {internet: {ipv4_address: 203.0.113.20}}
+  pub_b:
+    <<: *node
+    command: sleep infinity
+    networks: {internet: {ipv4_address: 203.0.113.21}}
