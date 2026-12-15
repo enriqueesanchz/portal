@@ -135,7 +135,7 @@ func TestForwardTCPAndUDP(t *testing.T) {
 	echoUDP, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	defer echoUDP.Close()
 	go func() {
-		b := make([]byte, 2048)
+		b := make([]byte, 65536)
 		for {
 			n, from, err := echoUDP.ReadFromUDPAddrPort(b)
 			if err != nil {
@@ -171,6 +171,17 @@ func TestForwardTCPAndUDP(t *testing.T) {
 	u.Write([]byte("ping"))
 	if n, err := u.Read(buf); err != nil || string(buf[:n]) != "ping" {
 		t.Fatalf("udp echo: %q, %v", buf[:n], err)
+	}
+	// Datagrams larger than a QUIC datagram can be are split and put back
+	// together (QUIC starts at 1280-byte packets).
+	for _, size := range []int{1316, 1452, 9000} {
+		big := make([]byte, size)
+		rand.Read(big)
+		u.Write(big)
+		got := make([]byte, 65536)
+		if n, err := u.Read(got); err != nil || !bytes.Equal(got[:n], big) {
+			t.Fatalf("udp echo of %d bytes: got %d, %v", size, n, err)
+		}
 	}
 
 	// A target the host did not expose is refused.

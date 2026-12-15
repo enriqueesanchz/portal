@@ -150,9 +150,10 @@ B$ ssh -p 2222 localhost
 - `-x [udp:]TARGET` exposes a service. `-L [udp:]LPORT:TARGET` listens on
   `127.0.0.1:LPORT` and forwards to the peer's `TARGET` (`PORT` or
   `HOST:PORT`). TCP is the default.
-- UDP stays UDP: unordered, never retransmitted. Datagrams over ~1.1 KB are
-  dropped with a warning for the first few seconds, until the limit grows
-  to ~1.4 KB. SRT and MPEG-TS (1316 bytes) may lose their first seconds.
+- UDP stays UDP: unordered, never retransmitted. Datagrams of any size get
+  through: those larger than the path allows yet are split and put back
+  together, so SRT and MPEG-TS (1316 bytes) work from the first packet. See
+  BENCHMARK.md for live streams.
 
 ### Debugging
 QUIC always encrypts. `--keylog FILE` writes the TLS secrets in the standard

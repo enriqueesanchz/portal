@@ -1,17 +1,20 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -181,13 +184,24 @@ func splice(c *net.TCPConn, s *quic.Stream) error {
 
 // UDP flows: each local client address (or each flow opened by the peer)
 // gets a flow ID, announced on the control stream; datagrams then carry
-// only uvarint(id) + payload. IDs are odd for the host and even for the
+// only uvarint(id<<1) + payload. IDs are odd for the host and even for the
 // joiner, so both sides can open flows without coordination.
+//
+// A datagram larger than a QUIC datagram can be right now (~1.2 KB until
+// path MTU discovery raises it, which takes seconds on long or lossy
+// paths, and for good on paths with a small MTU) is split: each fragment
+// carries uvarint(id<<1|1), a message number, its index and the count. The
+// receiver delivers the datagram once every fragment is in; if one is lost
+// the datagram is, as with IP fragmentation.
 const (
-	flowIdle     = 2 * time.Minute
-	maxPending   = 16 // datagrams buffered per flow before its announcement
-	oversizeWarn = 5
+	flowIdle   = 2 * time.Minute
+	maxPending = 16 // datagrams buffered per flow before its announcement
+	fragHeader = 4  // message number (2 bytes), index, count
+	maxPartial = 64 // datagrams being reassembled at once
+	partialAge = 2 * time.Second
 )
+
+var now = time.Now // fragment ages; tests fake it
 
 type udpFlow struct {
 	local  *net.UDPConn   // our listener, when we opened the flow
@@ -197,16 +211,30 @@ type udpFlow struct {
 }
 
 type udpTable struct {
-	t        *tunnel
-	mu       sync.Mutex
-	next     uint32
-	flows    map[uint32]*udpFlow
-	pending  map[uint32][][]byte
-	warnings int
+	t       *tunnel
+	mu      sync.Mutex
+	next    uint32
+	flows   map[uint32]*udpFlow
+	pending map[uint32][][]byte
+	msg     atomic.Uint32 // fragmented datagrams sent, numbering them
+	partial map[partKey]*partial
+	lastMsg int64 // highest extended message number received
+}
+
+type partKey struct {
+	id  uint32
+	msg int64 // the 16-bit message number, extended
+}
+
+type partial struct {
+	frags [][]byte
+	have  int
+	since time.Time
 }
 
 func (u *udpTable) init(t *tunnel) {
 	u.t, u.flows, u.pending = t, map[uint32]*udpFlow{}, map[uint32][][]byte{}
+	u.partial = map[partKey]*partial{}
 	u.next = 2
 	if t.host {
 		u.next = 1
@@ -214,18 +242,100 @@ func (u *udpTable) init(t *tunnel) {
 }
 
 func (u *udpTable) send(id uint32, payload []byte) {
-	b := binary.AppendUvarint(make([]byte, 0, len(payload)+5), uint64(id))
+	b := binary.AppendUvarint(make([]byte, 0, len(payload)+5), uint64(id)<<1)
 	err := u.t.conn.SendDatagram(append(b, payload...))
 	var tooLarge *quic.DatagramTooLargeError
-	if errors.As(err, &tooLarge) {
-		u.mu.Lock()
-		u.warnings++
-		warn := u.warnings <= oversizeWarn
-		u.mu.Unlock()
-		if warn {
-			u.t.opts.Warn("dropped a %d-byte UDP datagram: the path allows %d bytes for now",
-				len(payload), tooLarge.MaxDatagramPayloadSize-int64(len(b)))
+	if !errors.As(err, &tooLarge) {
+		return // sent, or lost as UDP may be
+	}
+	for _, frag := range fragment(id, uint16(u.msg.Add(1)), payload, int(tooLarge.MaxDatagramPayloadSize)) {
+		_ = u.t.conn.SendDatagram(frag)
+	}
+}
+
+// fragment splits payload into datagrams of at most limit bytes, or none
+// if it can't (QUIC allows ≥1.1 KB and a UDP datagram is <64 KB, so it can).
+func fragment(id uint32, msg uint16, payload []byte, limit int) [][]byte {
+	head := binary.AppendUvarint(nil, uint64(id)<<1|1)
+	room := limit - len(head) - fragHeader
+	if room <= 0 || len(payload) > 255*room {
+		return nil
+	}
+	count := max(1, (len(payload)+room-1)/room)
+	out := make([][]byte, count)
+	for i := range count {
+		part := payload[i*room : min(len(payload), (i+1)*room)]
+		b := append(make([]byte, 0, len(head)+fragHeader+len(part)), head...)
+		b = append(b, byte(msg>>8), byte(msg), byte(i), byte(count))
+		out[i] = append(b, part...)
+	}
+	return out
+}
+
+// decode returns a received datagram's flow and payload, or a nil payload
+// if it is malformed or a fragment of one not yet complete.
+func (u *udpTable) decode(d []byte) (uint32, []byte) {
+	key, n := binary.Uvarint(d)
+	if n <= 0 || key>>1 > math.MaxUint32 {
+		return 0, nil
+	}
+	id, payload := uint32(key>>1), d[n:]
+	if key&1 == 1 {
+		payload = u.reassemble(id, payload)
+	}
+	return id, payload
+}
+
+// reassemble adds a fragment; it returns the datagram once complete.
+func (u *udpTable) reassemble(id uint32, d []byte) []byte {
+	if len(d) < fragHeader {
+		return nil
+	}
+	i, count := int(d[2]), int(d[3])
+	if count == 0 || i >= count {
+		return nil
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	// Message numbers wrap every 65536 fragmented datagrams; taking each
+	// as the one closest to the highest seen keeps a fragment left from a
+	// previous round from being joined with a new datagram's.
+	m := binary.BigEndian.Uint16(d)
+	key := partKey{id, u.lastMsg + int64(int16(m-uint16(u.lastMsg)))}
+	u.lastMsg = max(u.lastMsg, key.msg)
+	p := u.partial[key]
+	if p == nil || len(p.frags) != count || now().Sub(p.since) > partialAge {
+		if len(u.partial) >= maxPartial {
+			u.dropOldest()
 		}
+		p = &partial{frags: make([][]byte, count), since: now()}
+		u.partial[key] = p
+	}
+	if p.frags[i] == nil {
+		p.frags[i] = d[fragHeader:]
+		p.have++
+	}
+	if p.have < count {
+		return nil
+	}
+	delete(u.partial, key)
+	return bytes.Join(p.frags, nil)
+}
+
+// dropOldest forgets the partial datagram waiting longest, and any older
+// than partialAge (their fragments are lost). u.mu is held.
+func (u *udpTable) dropOldest() {
+	var oldest partKey
+	var t time.Time
+	for k, p := range u.partial {
+		if now().Sub(p.since) > partialAge {
+			delete(u.partial, k)
+		} else if t.IsZero() || p.since.Before(t) {
+			oldest, t = k, p.since
+		}
+	}
+	if len(u.partial) >= maxPartial {
+		delete(u.partial, oldest)
 	}
 }
 
@@ -332,16 +442,15 @@ func (u *udpTable) receive(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		id, n := binary.Uvarint(d)
-		if n <= 0 {
+		id, payload := u.decode(d)
+		if payload == nil {
 			continue
 		}
-		payload := d[n:]
 		u.mu.Lock()
-		f := u.flows[uint32(id)]
-		if f == nil && len(u.pending[uint32(id)]) < maxPending {
+		f := u.flows[id]
+		if f == nil && len(u.pending[id]) < maxPending {
 			// The datagram overtook its flow's announcement.
-			u.pending[uint32(id)] = append(u.pending[uint32(id)], payload)
+			u.pending[id] = append(u.pending[id], payload)
 		}
 		if f != nil {
 			f.last = time.Now()
@@ -370,4 +479,9 @@ func (u *udpTable) expire(cutoff time.Time) {
 		}
 	}
 	clear(u.pending)
+	for k, p := range u.partial {
+		if cutoff.IsZero() || now().Sub(p.since) > partialAge {
+			delete(u.partial, k)
+		}
+	}
 }

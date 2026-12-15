@@ -335,13 +335,26 @@ at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
 * **TCP forwards**: one stream per connection, header `type ‖ len ‖
   target`. Half-closes map to FIN, errors map to stream resets and TCP RST.
   The peer checks the target against its `-x` list.
-* **UDP forwards**: QUIC datagrams carrying `uvarint(flow id) ‖ payload`.
-  The flow's target is announced once on the control stream; datagrams that
-  overtake the announcement are queued (up to 16). Flow ids are odd for the
-  host and even for the joiner, so neither side needs to coordinate. Flows
-  expire after 2 minutes idle. Oversized datagrams are dropped with a warning
-  (first 5), since quic-go grows the limit from ~1.1 KB to ~1.4 KB with
-  DPLPMTUD.
+* **UDP forwards**: QUIC datagrams carrying `uvarint(flow id << 1) ‖
+  payload`. The flow's target is announced once on the control stream;
+  datagrams that overtake the announcement are queued (up to 16). Flow ids
+  are odd for the host and even for the joiner, so neither side needs to
+  coordinate. Flows expire after 2 minutes idle.
+
+  A QUIC datagram must fit in one packet: ~1.2 KB until DPLPMTUD raises it
+  to ~1.4 KB. That takes ~30 ms on a short path but seconds at 200 ms RTT
+  or with loss, and never happens on a path with a smaller MTU (VPNs,
+  NAT64). A larger datagram (SRT and MPEG-TS use 1316 bytes; DNS and games
+  can go to several KB) is split into fragments: `uvarint(flow id << 1 | 1)
+  ‖ message (2 bytes) ‖ index ‖ count ‖ part`, sized to what QUIC accepts
+  right then. The receiver delivers it once every part is in, and keeps at
+  most 64 incomplete ones, 2 s each: a lost part loses the datagram, as
+  with IP fragmentation. Message numbers wrap every 65536 fragmented
+  datagrams, under 2 s above ~350 Mbit/s, so the receiver extends them to
+  64 bits, taking each as the one closest to the highest seen; a part left
+  from the previous round is never joined with a new datagram's. Raising QUIC's initial packet size instead would
+  break the handshake on such paths, since QUIC pads its handshake packets
+  to that size.
 
 ## Lanes: parallel connections
 
