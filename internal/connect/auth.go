@@ -55,6 +55,11 @@ func quicConfig() *quic.Config {
 		MaxIncomingStreams:         1 << 12,
 		MaxIncomingUniStreams:      4, // the peer's stripe of the pipe (tunnel/stripe.go)
 		EnableDatagrams:            true,
+		// QUIC's minimum. quic-go's default, 1280 bytes of UDP payload,
+		// makes 1308-byte IPv4 packets (1328 on IPv6): no handshake on a
+		// path with the 1280-byte MTU IPv6 guarantees, as tunnels and
+		// mobile networks often have. Path MTU discovery raises it.
+		InitialPacketSize: 1200,
 	}
 }
 

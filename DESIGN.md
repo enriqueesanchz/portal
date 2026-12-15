@@ -318,7 +318,11 @@ validated.
 
 Tuning: 32 MiB stream and 64 MiB connection windows (enough for ~2.5 Gbit/s
 at 100 ms RTT), 8 MiB socket buffers, 5 s keep-alives (well under typical
-30 s NAT UDP timeouts), 30 s idle timeout, datagrams enabled.
+30 s NAT UDP timeouts), 30 s idle timeout, datagrams enabled. The first
+packets are 1200 bytes, QUIC's minimum, rather than quic-go's 1280: those
+make 1308-byte IPv4 packets, which a path with IPv6's guaranteed 1280-byte
+MTU (tunnels, mobile networks) drops, so no handshake could complete there.
+Path MTU discovery raises the size from there.
 
 ## Data plane
 
