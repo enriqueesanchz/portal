@@ -40,6 +40,7 @@ const (
 	ctlDone       = 1 // we read the whole pipe stream
 	ctlUDPOpen    = 2 // flow id(4) target
 	ctlUDPRefused = 3 // flow id(4)
+	ctlDoneAck    = 4 // we got your ctlDone
 )
 
 // ErrInterrupted is returned when ctx is cancelled (Ctrl+C).
@@ -73,6 +74,8 @@ type tunnel struct {
 
 	sent, received, peerDone chan struct{}
 	peerDoneOnce             sync.Once
+	doneAcked                chan struct{} // the peer got our ctlDone
+	doneAckedOnce            sync.Once
 	outputGone               atomic.Bool
 	udp                      udpTable
 }
@@ -91,6 +94,7 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 	t := &tunnel{
 		conn: conn, ctrl: ctrl, host: host, opts: opts,
 		sent: make(chan struct{}), received: make(chan struct{}), peerDone: make(chan struct{}),
+		doneAcked: make(chan struct{}),
 	}
 	t.udp.init(t)
 	connCtx := conn.Context()
@@ -136,9 +140,20 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 	}
 	select {
 	case <-finished:
+		// Our ctlDone may still be in flight, and a CONNECTION_CLOSE sent
+		// with it may be lost with it: the peer would wait for its idle
+		// timeout and fail. Close once it has our ctlDone, or it closed.
+		select {
+		case <-t.doneAcked:
+		case <-connCtx.Done():
+		case <-time.After(gracePeriod):
+		}
 		conn.CloseWithError(codeDone, "")
 		return nil
 	case <-connCtx.Done():
+		if finished != nil && t.allThrough() {
+			return nil // how the connection ends doesn't matter then
+		}
 		if t.outputGone.Load() {
 			return nil
 		}
@@ -167,6 +182,18 @@ func (t *tunnel) pipeFinished() <-chan struct{} {
 		close(ch)
 	}()
 	return ch
+}
+
+// allThrough reports whether pipeFinished has closed or is about to.
+func (t *tunnel) allThrough() bool {
+	for _, ch := range []chan struct{}{t.sent, t.received, t.peerDone} {
+		select {
+		case <-ch:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // closeReason turns the connection's close cause into the result of Run.
@@ -325,6 +352,9 @@ func (t *tunnel) readControl() {
 		switch hdr[0] {
 		case ctlDone:
 			t.peerDoneOnce.Do(func() { close(t.peerDone) })
+			t.sendControl(ctlDoneAck, nil)
+		case ctlDoneAck:
+			t.doneAckedOnce.Do(func() { close(t.doneAcked) })
 		case ctlUDPOpen:
 			if len(payload) > 4 {
 				t.udp.open(binary.BigEndian.Uint32(payload), string(payload[4:]))

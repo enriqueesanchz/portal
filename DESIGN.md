@@ -339,7 +339,12 @@ Path MTU discovery raises the size from there.
   unacknowledged data. So a side closes the connection only when (1) it
   finished sending (FIN), (2) it read the peer's FIN, and (3) the peer sent
   `done` on the control stream, meaning it read all of our data. A close
-  with code 0 from the peer is therefore always a success.
+  with code 0 from the peer is therefore always a success. Our own `done`
+  may still be in flight, though, in the same packet as our close: if that
+  one is lost, the peer never learns it finished and fails after its idle
+  timeout. So each side acknowledges the peer's `done`, and closes once
+  its own is acknowledged (3 s at most); a side that has everything treats
+  any end of the connection as success.
 * **`| head`**: if stdout breaks, that side closes with "output closed" and
   exits 0, and the producer side fails, as in a local pipeline.
 * **TCP forwards**: one stream per connection, header `type ‖ len ‖
