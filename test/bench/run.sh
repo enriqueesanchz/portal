@@ -3,6 +3,7 @@
 #   run.sh [SECTION...]   transfer, connect, forward, nat (default: all)
 # Environment: REPS (default 3) runs per measurement, median reported;
 # SCENARIOS and TOOLS to pick network scenarios (see below) and tools;
+# NAT_PAIRS, the NAT pairs of the nat section;
 # FILE_MB, the transfer size; TIMEOUT (s) per run; PORTAL_LANES is passed
 # on to portal.
 #
@@ -355,10 +356,15 @@ nat_path() {
 	awk -v r=$((after - before)) -v n=$GiB 'BEGIN {p = 100 * r / n; if (p > 90) print "relay"; else if (p < 2) print "direct"; else printf "%d%% relayed\n", p}'
 }
 
+# NAT_PAIRS overrides the pairs (host's NAT:joiner's NAT). The random
+# symmetric/port-restricted pairs are the birthday attack, both ways round.
+NAT_PAIRS=${NAT_PAIRS:-"full-cone:full-cone port-restricted:port-restricted port-restricted:symmetric
+	port-restricted:symmetric-random symmetric-random:port-restricted symmetric:symmetric
+	symmetric-random:symmetric-random"}
+
 nat() {
-	local pairs="full-cone:full-cone port-restricted:port-restricted port-restricted:symmetric symmetric:symmetric symmetric-random:symmetric-random"
 	local p tool row
-	for p in $pairs; do
+	for p in $NAT_PAIRS; do
 		setup "${p%:*}" "${p#*:}"
 		A=peer_a B=peer_b
 		for r in nat_a nat_b pub_a pub_b $RELAYS; do shape $r; done
