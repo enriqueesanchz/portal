@@ -17,7 +17,8 @@ RUN --mount=type=cache,target=/cache go mod download
 COPY . .
 RUN --mount=type=cache,target=/cache \
     go build -trimpath -ldflags='-s -w' -o /out/portal . && \
-    go build -trimpath -ldflags='-s -w' -o /out/portal-infra ./cmd/portal-infra
+    go build -trimpath -ldflags='-s -w' -o /out/portal-infra ./cmd/portal-infra && \
+    go build -trimpath -ldflags='-s -w' -o /out/portal-stream ./cmd/portal-stream
 
 # Image used by the e2e scenarios: peers, NAT routers and infra share it.
 FROM alpine:3.22 AS e2e

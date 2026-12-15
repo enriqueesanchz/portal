@@ -8,6 +8,7 @@ This document explains *why* portal is built the way it is. The README covers
 ```
 main.go                 entry point (so `go install …/portal@latest` works)
 cmd/portal-infra        STUN servers + DHT node for isolated networks (e2e)
+cmd/portal-stream       constant-bitrate stream sender/receiver (e2e, bench)
 internal/ticket         256-bit secret, checksum, HKDF key derivation
 internal/bencode        the bencode subset the DHT needs
 internal/dht            KRPC, iterative lookups, BEP 44 client, storing node
@@ -489,8 +490,10 @@ scenario disables offloads and GSO on both ends.
 
   The suite runs the full ordered 5×5 matrix (roles matter for prediction
   and for which side of the birthday attack each one plays), open↔open,
-  open↔symmetric, two peers on one LAN, blocked UDP, TCP forwarding, reuse
-  of a burned ticket, and routers that forward ports on request. `make perf` puts portal next
+  open↔symmetric, two peers on one LAN, blocked UDP, TCP forwarding, a
+  live-video-like UDP stream (1316-byte datagrams, fragmented at first:
+  none may be lost), reuse of a burned ticket, and routers that forward ports on
+  request. `make perf` puts portal next
   to plain TCP (kernel CUBIC, default buffers, no encryption) on the same
   paths, with netem latency and loss on the NAT router, so results are read
   as a ratio on whatever machine runs them.

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Compares portal with similar tools on the topology in compose.yaml.
-#   run.sh [SECTION...]   transfer, connect, forward, nat (default: all)
+#   run.sh [SECTION...]   transfer, connect, forward, stream, nat (default: all)
 # Environment: REPS (default 3) runs per measurement, median reported;
 # SCENARIOS and TOOLS to pick network scenarios (see below) and tools;
 # NAT_PAIRS, the NAT pairs of the nat section;
-# FILE_MB, the transfer size; TIMEOUT (s) per run; PORTAL_LANES is passed
+# FILE_MB, the transfer size; STREAM_S and STREAM_SIZE, the stream's length
+# in seconds and packet size; TIMEOUT (s) per run; PORTAL_LANES is passed
 # on to portal.
 #
 # Every tool runs its default transport with self-hosted servers, so nothing
@@ -330,6 +331,98 @@ forward() {
 	done
 }
 
+# --- stream: a live-video-like stream through each tunnel --------------------
+# portal-stream sends 8 Mbit/s of STREAM_SIZE-byte packets (default 1316,
+# SRT's and MPEG-TS's size) from A to a receiver on B for STREAM_S seconds. B runs the receiver
+# behind the exposed port, A sends into its forward. Over UDP (udp: no
+# tunnel; portal-udp: portal -u) a lost packet stays lost; over TCP (tcp:
+# no tunnel; portal, tailcat, dumbpipe) it is resent, which shows as delay.
+# Records the loss after a 3 s warm-up, in % (for TCP: what didn't arrive
+# within 10 s of the end), and the one-way delay (the containers share a
+# clock).
+STREAM_S=${STREAM_S:-20}
+STREAM_SIZE=${STREAM_SIZE:-1316}
+
+stream_up() { # stream_up TOOL: A's 127.0.0.1:6000 reaches B's :5000
+	local code
+	case $1 in
+	udp | tcp) return ;; # no tunnel: A sends to B's address
+	portal-udp)
+		dx -d "$B" sh -c "portal -x udp:5000 2> /tmp/lerr > /dev/null"
+		code=$(wait_code "$B" '^[a-z2-7]{56}$') || return
+		dx -d "$A" sh -c "portal $code -L udp:6000:5000 < /dev/null > /dev/null 2> /tmp/lerr2"
+		for _ in $(seq 1 300); do sh_in "$A" 'grep -q "Peer connected" /tmp/lerr2' && return; sleep 0.1; done
+		return 1 ;;
+	portal)
+		dx -d "$B" sh -c "portal -x 5000 2> /tmp/lerr > /dev/null"
+		code=$(wait_code "$B" '^[a-z2-7]{56}$') || return
+		dx -d "$A" sh -c "portal $code -L 6000:5000 < /dev/null > /dev/null 2>&1" ;;
+	tailcat)
+		dx -d "$B" sh -c "tailcat serve 5000 2> /tmp/lerr > /dev/null"
+		code=$(wait_code "$B" 'tc[A-Za-z0-9_-]{20,}') || return
+		dx -d "$A" sh -c "tailcat forward $code 6000:5000 > /dev/null 2>&1" ;;
+	dumbpipe)
+		dx -d "$B" sh -c "dumbpipe listen-tcp --host 127.0.0.1:5000 2> /tmp/lerr > /dev/null"
+		code=$(wait_code "$B" 'endpoint[a-z0-9]{20,}') || return
+		dx -d "$A" sh -c "dumbpipe connect-tcp --addr 127.0.0.1:6000 $code > /dev/null 2>&1" ;;
+	esac
+	# A TCP tunnel is up once a round trip works; the echo server then
+	# makes room for the receiver, which takes a single connection.
+	sh_in "$B" 'socat TCP-LISTEN:5000,fork,reuseaddr EXEC:cat >/dev/null 2>&1 &'
+	for _ in $(seq 1 300); do
+		sh_in "$A" 'python3 /bench/rr.py 6000 3 >/dev/null 2>&1' && { sh_in "$B" 'pkill socat; true'; return; }
+		sleep 0.1
+	done
+	return 1
+}
+
+# stream_once TOOL: prints "LOSS P50 P99" (or "fail - -") and the
+# receiver's own line on stderr.
+stream_once() {
+	local tool=$1 to=127.0.0.1:6000 flag=-tcp sent res
+	[[ $tool == *udp ]] && flag=
+	[ $tool = udp ] || [ $tool = tcp ] && to=$BIP:5000
+	clean
+	stream_up $tool || { echo "  stream $tool: tunnel did not come up" >&2; echo fail - -; return; }
+	dx -d "$B" sh -c "portal-stream recv $flag -dur $((STREAM_S + 10))s :5000 > /tmp/stream"
+	sleep 0.3
+	# A TCP sender blocks while the tunnel can't keep up, and may be
+	# stopped before it prints its count: it is known anyway (at 8 Mbit/s,
+	# one packet every STREAM_SIZE µs).
+	sh_in "$A" "timeout $((STREAM_S + 30)) portal-stream send $flag -size $STREAM_SIZE -dur ${STREAM_S}s $to" >/dev/null
+	sent=$((STREAM_S * 1000000 / STREAM_SIZE))
+	res=
+	for _ in $(seq 1 100); do res=$(sh_in "$B" 'cat /tmp/stream 2>/dev/null') && [ -n "$res" ] && break; sleep 0.2; done
+	echo "    $res" >&2
+	# Loss after the warm-up, the end's included: of sent, how many never
+	# came (lost_after counts up to the last one seen).
+	awk -v sent="$sent" '{for (i = 1; i <= NF; i++) {split($i, kv, "="); v[kv[1]] = kv[2]}}
+		END {if (v["received"] == "") {print "fail - -"; exit}
+			printf "%.2f %s %s\n", 100 * (v["lost_after"] + sent - 1 - v["last_seq"]) / sent, v["delay_p50"], v["delay_p99"]}' <<<"$res"
+}
+
+# stream: each tool REPS times; each metric is the median of its runs.
+stream() {
+	local s=$1 tool runs col m metric
+	BIP=$(sh_in "$B" "ip -o -4 addr | awk '/203\\.0\\.113/ {sub(/\\/.*/, \"\", \$4); print \$4}'")
+	for tool in udp portal-udp tcp portal tailcat dumbpipe; do
+		want $tool || continue
+		if { [ $tool = udp ] || [ $tool = tcp ] || [ $tool = dumbpipe ]; } && [ "$A" != pub_a ]; then
+			record stream "$s" $tool loss_pct n/a
+			continue
+		fi
+		runs=$(for _ in $(seq $REPS); do stream_once $tool; done)
+		col=1
+		for metric in loss_pct delay_p50_ms delay_p99_ms; do
+			m=$(awk -v c=$col '$c != "fail" && $c != "-" {print $c}' <<<"$runs" | median)
+			[ "$m" = - ] && m=fail
+			record stream "$s" $tool $metric "$m"
+			col=$((col + 1))
+		done
+		printf '  stream  %-15s %-10s %s\n' "$s" $tool "$(tr '\n' '|' <<<"$runs")"
+	done
+}
+
 # --- nat: which NAT pairs each tool connects, and over which path -------------
 
 relay_bytes() { # bytes the relay servers have received so far
@@ -432,6 +525,10 @@ table(f"Transfer: a {sys.argv[2]} MiB file, end to end, seconds (lower is better
 table("Connect: a 64 KiB file, end to end, seconds (lower is better)", "connect", "seconds", files)
 table("Forwarded TCP port: iperf3 MB/s (higher is better)", "forward", "MBps", fwd)
 table("Forwarded TCP port: request round trip, median ms (lower is better)", "forward", "rtt_ms", fwd)
+st = ["udp", "portal-udp", "tcp", "portal", "tailcat", "dumbpipe"]
+table("Live stream, 8 Mbit/s: loss after warm-up, % (lower is better)", "stream", "loss_pct", st)
+table("Live stream: one-way delay, median ms (lower is better)", "stream", "delay_p50_ms", st)
+table("Live stream: one-way delay, p99 ms (lower is better)", "stream", "delay_p99_ms", st)
 if ("nat", "path") in d:
     pairs = []
     for sec, s, *_ in rows:
@@ -453,13 +550,13 @@ EOF
 	echo "report: test/bench/out/report.md"
 }
 
-sections=${*:-transfer connect forward nat}
+sections=${*:-transfer connect forward stream nat}
 : > $results
 setup
 for sec in $sections; do
 	case $sec in
 	nat) nat ;;
-	transfer | connect | forward)
+	transfer | connect | forward | stream)
 		for s in $SCENARIOS; do
 			scenario "$s"
 			$sec "$s"

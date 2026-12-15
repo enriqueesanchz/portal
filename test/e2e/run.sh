@@ -149,6 +149,7 @@ features() {
 	setup full-cone port-restricted
 	ticket_reuse
 	tcp_forward
+	udp_stream
 }
 
 ticket_reuse() {
@@ -175,6 +176,26 @@ tcp_forward() {
 	[ "$(sh_in peer_a 'sha256sum < /tmp/file')" = "$(sh_in peer_b 'sha256sum < /tmp/got')" ] && got=ok
 	report "tcp forward -x 8080 / -L 9000:8080" ok "$got" ""
 	sh_in peer_a 'pkill portal; pkill nc; true'
+}
+
+# udp_stream: a live-video-like stream (8 Mbit/s of 1316-byte datagrams,
+# SRT's and MPEG-TS's size, for 10 s) through a UDP forward. Until QUIC's
+# path MTU discovery raises the packet size, datagrams that big are split
+# in two: none may be lost, from the first.
+udp_stream() {
+	local ticket sent res lost
+	sh_in peer_a ': > /tmp/in; rm -f /tmp/stream'
+	ticket=$(start_host peer_a -x udp:5000) # after its pkill, which matches portal-stream too
+	dc exec -d peer_a sh -c 'portal-stream recv -dur 20s :5000 > /tmp/stream'
+	sent=$(sh_in peer_b "pkill -x portal; ($PORTAL -L udp:6000:5000 $ticket < /dev/null > /dev/null 2>/tmp/err &)
+		for i in \$(seq 100); do grep -q 'Peer connected' /tmp/err && break; sleep 0.1; done
+		portal-stream send -dur 10s 127.0.0.1:6000; pkill -x portal" | grep -oE 'sent=[0-9]+' | cut -d= -f2)
+	for _ in $(seq 50); do res=$(sh_in peer_a 'cat /tmp/stream') && [ -n "$res" ] && break; sleep 0.2; done
+	# Every loss, the ones at the very end included.
+	lost=$(awk -v sent="${sent:-0}" '{for (i = 1; i <= NF; i++) {split($i, kv, "="); v[kv[1]] = kv[2]}}
+		END {print v["lost_warmup"] + v["lost_after"] + sent - 1 - v["last_seq"]}' <<<"${res:-last_seq=-1 lost_warmup=0 lost_after=0}")
+	report "udp stream, 1316 B at 8 Mbit/s" 0 "$lost" "($res)"
+	sh_in peer_a 'pkill portal; true'
 }
 
 # Both senders below time from the first byte and print "BYTES MS".
