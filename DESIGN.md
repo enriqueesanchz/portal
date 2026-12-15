@@ -471,6 +471,16 @@ scenario disables offloads and GSO on both ends.
   pair of NATs, the birthday attack over loopback, probe authentication (a
   stranger gets no answer), and DHT put/get across nodes including stale sequence numbers
   and forged items.
+* **Fuzzing** (`make fuzz [FUZZTIME=1m]`) feeds arbitrary bytes to
+  everything that parses input from the network or the user: bencode, DHT
+  queries and node lists, STUN, tickets, rendezvous records, UPnP replies,
+  pipe frames and UDP datagrams. Besides not panicking, each target checks
+  a property: what decodes encodes back the same, DHT nodes yield only
+  usable addresses, a frame never exceeds a chunk. `go test` replays the
+  seeds and any crash saved in `testdata/fuzz`. UDP fragmentation also has
+  a randomized test (`PORTAL_SEED` replays a run): random sizes, size
+  limits, loss and reordering, past the 16-bit message number's
+  wrap-around, where every datagram delivered must be one that was sent.
 * **Integration tests** (`internal/tunnel`) run both sides in-process over
   loopback with real STUN, real QUIC and an in-memory store: data integrity
   both ways, confirmation (accept, reject, no terminal), TCP and UDP
