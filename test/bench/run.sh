@@ -341,39 +341,57 @@ relay_bytes() { # bytes the relay servers have received so far
 	echo $total
 }
 
-# nat_path TOOL: moves 1 GiB and prints direct, relay, N% relayed or fail,
-# from the bytes the relay servers saw: tools that start relayed and upgrade
-# later (Tailcat, croc) are caught whatever they log.
-nat_path() {
-	local before after ok
+# nat_once TOOL: moves 1 GiB and prints the path (direct, relay, N% relayed
+# or fail), from the bytes the relay servers saw, so tools that start
+# relayed and upgrade later (Tailcat, croc) are caught whatever they log;
+# then a tab and the seconds, end to end.
+nat_once() {
+	local before after out
 	before=$(relay_bytes)
 	case $1 in
-	portal | tailcat | croc) ok=$(PIPE_N=16 pipe_once $1 2>/dev/null) ;;
-	wormhole) ok=$(file_once $1 $((GiB / 1024)) 2>/dev/null) ;;
+	portal | tailcat | croc) out=$(PIPE_N=16 pipe_once $1 2>/dev/null) && out=${out##* } ;;
+	wormhole) out=$(file_once $1 $((GiB / 1024)) 2>/dev/null) ;;
 	esac
 	after=$(relay_bytes)
-	[ -n "$ok" ] || { echo fail; return; }
-	awk -v r=$((after - before)) -v n=$GiB 'BEGIN {p = 100 * r / n; if (p > 90) print "relay"; else if (p < 2) print "direct"; else printf "%d%% relayed\n", p}'
+	[ -n "$out" ] || { printf 'fail\t-\n'; return; }
+	awk -v r=$((after - before)) -v n=$GiB -v t="$out" 'BEGIN {p = 100 * r / n
+		if (p > 90) s = "relay"; else if (p < 2) s = "direct"; else s = sprintf("%d%% relayed", p)
+		print s "\t" t}'
 }
 
-# NAT_PAIRS overrides the pairs (host's NAT:joiner's NAT). The random
-# symmetric/port-restricted pairs are the birthday attack, both ways round.
-NAT_PAIRS=${NAT_PAIRS:-"full-cone:full-cone port-restricted:port-restricted port-restricted:symmetric
-	port-restricted:symmetric-random symmetric-random:port-restricted symmetric:symmetric
-	symmetric-random:symmetric-random"}
+# NAT_PAIRS overrides the pairs (host's NAT:joiner's NAT); the default is
+# every ordered pair, since the host and the joiner do different things.
+# Each peer's link gets 5 ms and the relays 10 ms, so a relayed path costs
+# 20 ms more per round trip than a direct one.
+NATS="full-cone restricted-cone port-restricted symmetric symmetric-random"
+NAT_PAIRS=${NAT_PAIRS:-$(for a in $NATS; do for b in $NATS; do echo "$a:$b"; done; done)}
 
 nat() {
-	local p tool row
+	local p tool row r rr path secs
 	for p in $NAT_PAIRS; do
 		setup "${p%:*}" "${p#*:}"
 		A=peer_a B=peer_b
-		for r in nat_a nat_b pub_a pub_b $RELAYS; do shape $r; done
+		for r in nat_a nat_b pub_a pub_b; do shape $r; done
+		for r in $RELAYS; do shape $r delay 10ms; done
+		shape $A delay 5ms
+		shape $B delay 5ms
 		row=""
 		for tool in portal tailcat croc wormhole; do
 			want $tool || continue
-			r=$(nat_path $tool)
-			record nat "$p" $tool path "$r"
-			row+="$tool=$r "
+			IFS=$'\t' read -r path secs < <(nat_once $tool)
+			record nat "$p" $tool path "$path"
+			record nat "$p" $tool seconds "$secs"
+			row+="$tool=$path/${secs}s"
+			# Request round trip through a forwarded port, for the tools
+			# that forward one.
+			if [ $tool = portal ] || [ $tool = tailcat ]; then
+				clean
+				rr=fail
+				forward_up $tool && rr=$(sh_in "$B" 'python3 /bench/rr.py 15007 200') && rr=${rr% *}
+				record nat "$p" $tool rtt_ms "${rr:-fail}"
+				row+="/${rr:-fail}ms"
+			fi
+			row+=" "
 		done
 		printf '  nat     %-36s %s\n' "$p" "$row"
 	done
@@ -419,11 +437,17 @@ if ("nat", "path") in d:
     for sec, s, *_ in rows:
         if sec == "nat" and s not in pairs:
             pairs.append(s)
-    print("## NAT pairs: path used\n")
-    print("| NAT A : NAT B | " + " | ".join(["portal", "tailcat", "croc", "wormhole"]) + " |")
-    print("|---" * 5 + "|")
-    for p in pairs:
-        print(f"| {p} | " + " | ".join(d[("nat", "path")].get(p, {}).get(t, "") for t in ["portal", "tailcat", "croc", "wormhole"]) + " |")
+    nt = ["portal", "tailcat", "croc", "wormhole"]
+    for metric, title in [("path", "path used"), ("seconds", "1 GiB end to end, seconds"),
+                          ("rtt_ms", "request round trip through a forwarded port, median ms")]:
+        if ("nat", metric) not in d:
+            continue
+        print(f"## NAT pairs: {title}\n")
+        print("| NAT A : NAT B | " + " | ".join(nt) + " |")
+        print("|---" * (len(nt) + 1) + "|")
+        for p in pairs:
+            print(f"| {p} | " + " | ".join(d[("nat", metric)].get(p, {}).get(t, "") for t in nt) + " |")
+        print()
 EOF
 	} > out/report.md
 	echo "report: test/bench/out/report.md"
