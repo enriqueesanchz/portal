@@ -108,6 +108,11 @@ has no dependencies, and does two things generic libraries don't:
   confirmed closest nodes. Measured on the public DHT, a host that needs
   the joiner's record learns it ~2 s after the joiner starts, instead of
   ~5 s.
+* **Writes are resent, lookups aren't.** A `put` unanswered after 250 ms
+  is sent again (same transaction, idempotent), up to the 1 s query
+  timeout: with a single node, as in a private deployment, one lost packet
+  would lose the write. Lookups ask other nodes instead, and two thirds of
+  public nodes never answer: resending to them would only add traffic.
 
 Nothing waits on the DHT that doesn't have to. The host prints the ticket
 before publishing its record: the joiner polls for up to 45 s, and passing a

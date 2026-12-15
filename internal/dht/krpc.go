@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/enriqueesanchz/portal/internal/bencode"
 )
@@ -159,6 +160,13 @@ func (r *rpc) serve(from netip.AddrPort, tid string, msg bencode.Dict) {
 
 // query sends one query and waits for its response.
 func (r *rpc) query(ctx context.Context, to netip.AddrPort, method string, args bencode.Dict) (bencode.Dict, error) {
+	return r.ask(ctx, to, method, args, 0)
+}
+
+// ask is query, sent again every resend (if not 0) until answered: for
+// writes, where a lost packet would otherwise lose the write when few
+// nodes take it, while lookups have other nodes to ask.
+func (r *rpc) ask(ctx context.Context, to netip.AddrPort, method string, args bencode.Dict, resend time.Duration) (bencode.Dict, error) {
 	var t [4]byte
 	rand.Read(t[:])
 	tid := string(t[:])
@@ -179,25 +187,36 @@ func (r *rpc) query(ctx context.Context, to netip.AddrPort, method string, args 
 	if _, err := r.conn.WriteToUDPAddrPort(b, to); err != nil {
 		return nil, err
 	}
-	select {
-	case msg := <-ch:
-		if msg["y"] == "e" {
-			e, _ := msg["e"].(bencode.List)
-			re := &remoteError{}
-			if len(e) == 2 {
-				re.code, _ = e[0].(int64)
-				re.msg, _ = e[1].(string)
+	var again <-chan time.Time
+	if resend > 0 {
+		t := time.NewTicker(resend)
+		defer t.Stop()
+		again = t.C
+	}
+	for {
+		select {
+		case <-again:
+			_, _ = r.conn.WriteToUDPAddrPort(b, to) // a failure is one more loss
+			continue
+		case msg := <-ch:
+			if msg["y"] == "e" {
+				e, _ := msg["e"].(bencode.List)
+				re := &remoteError{}
+				if len(e) == 2 {
+					re.code, _ = e[0].(int64)
+					re.msg, _ = e[1].(string)
+				}
+				return nil, re
 			}
-			return nil, re
+			resp, ok := msg["r"].(bencode.Dict)
+			if !ok {
+				return nil, errors.New("dht: malformed response")
+			}
+			return resp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-r.done:
+			return nil, errClosed
 		}
-		resp, ok := msg["r"].(bencode.Dict)
-		if !ok {
-			return nil, errors.New("dht: malformed response")
-		}
-		return resp, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-r.done:
-		return nil, errClosed
 	}
 }

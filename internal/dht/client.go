@@ -170,10 +170,10 @@ func (c *Client) store(ctx context.Context, nodes []answer, pub ed25519.PublicKe
 		wg.Go(func() {
 			qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 			defer cancel()
-			_, err := c.rpc.query(qctx, n.addr, "put", bencode.Dict{
+			_, err := c.rpc.ask(qctx, n.addr, "put", bencode.Dict{
 				"id": string(c.id[:]), "token": n.token, "k": string(pub),
 				"seq": seq, "sig": string(sig), "v": string(value),
-			})
+			}, queryTimeout/4)
 			if err == nil {
 				mu.Lock()
 				stored++
