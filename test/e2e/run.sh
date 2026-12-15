@@ -56,8 +56,8 @@ report() { # report NAME WANT GOT DETAIL
 # exit code that both sides must return.
 transfer() {
 	local name=$1 h=$2 j=$3 want=$4 start ticket hrc jrc got detail
-	sh_in "$h" 'head -c 4000000 /dev/urandom > /tmp/in'
-	sh_in "$j" 'head -c 1000000 /dev/urandom > /tmp/in; rm -f /tmp/rc /tmp/out /tmp/err'
+	sh_in "$h" "head -c ${TR_H:-4000000} /dev/urandom > /tmp/in"
+	sh_in "$j" "head -c ${TR_J:-1000000} /dev/urandom > /tmp/in; rm -f /tmp/rc /tmp/out /tmp/err"
 	start=$(date +%s%N)
 	if ! ticket=$(start_host "$h"); then
 		report "$name" "$want" "$(wait_rc "$h")" "(host: $(sh_in "$h" 'tail -1 /tmp/err'))"
@@ -166,7 +166,7 @@ ticket_reuse() {
 
 tcp_forward() {
 	local ticket got
-	sh_in peer_a 'head -c 3000000 /dev/urandom > /tmp/file; : > /tmp/in; pkill nc; true'
+	sh_in peer_a "head -c ${TCP_BYTES:-3000000} /dev/urandom > /tmp/file; : > /tmp/in; pkill nc; true"
 	dc exec -d peer_a sh -c 'nc -N -l -p 8080 < /tmp/file > /dev/null'
 	ticket=$(start_host peer_a -x 8080)
 	sh_in peer_b "pkill portal; ($PORTAL -L 9000:8080 $ticket < /dev/null > /dev/null 2>/tmp/err &)
@@ -174,29 +174,40 @@ tcp_forward() {
 		nc -d 127.0.0.1 9000 > /tmp/got; pkill portal"
 	got=corrupt
 	[ "$(sh_in peer_a 'sha256sum < /tmp/file')" = "$(sh_in peer_b 'sha256sum < /tmp/got')" ] && got=ok
-	report "tcp forward -x 8080 / -L 9000:8080" ok "$got" ""
+	report "${1:-tcp forward -x 8080 / -L 9000:8080}" ok "$got" ""
 	sh_in peer_a 'pkill portal; pkill nc; true'
 }
 
 # udp_stream: a live-video-like stream (8 Mbit/s of 1316-byte datagrams,
 # SRT's and MPEG-TS's size, for 10 s) through a UDP forward. Until QUIC's
 # path MTU discovery raises the packet size, datagrams that big are split
-# in two: none may be lost, from the first.
+# in two: none may be lost or damaged, from the first.
 udp_stream() {
-	local ticket sent res lost
+	local res lost
+	res=$(udp_run 1316 8e6 10s)
+	lost=$(kv lost <<<"$res")
+	report "udp stream, 1316 B at 8 Mbit/s" 0/0 "$lost/$(kv corrupt <<<"$res")" "($res)"
+}
+
+# udp_run SIZE RATE DUR: a portal-stream through peer_b's -L udp:6000 to
+# peer_a's -x udp:5000; prints the receiver's results plus lost=, every
+# loss counted, the ones at the very end included.
+udp_run() {
+	local ticket sent res
 	sh_in peer_a ': > /tmp/in; rm -f /tmp/stream'
 	ticket=$(start_host peer_a -x udp:5000) # after its pkill, which matches portal-stream too
-	dc exec -d peer_a sh -c 'portal-stream recv -dur 20s :5000 > /tmp/stream'
+	dc exec -d peer_a sh -c 'portal-stream recv -dur 30s :5000 > /tmp/stream'
 	sent=$(sh_in peer_b "pkill -x portal; ($PORTAL -L udp:6000:5000 $ticket < /dev/null > /dev/null 2>/tmp/err &)
 		for i in \$(seq 100); do grep -q 'Peer connected' /tmp/err && break; sleep 0.1; done
-		portal-stream send -dur 10s 127.0.0.1:6000; pkill -x portal" | grep -oE 'sent=[0-9]+' | cut -d= -f2)
-	for _ in $(seq 50); do res=$(sh_in peer_a 'cat /tmp/stream') && [ -n "$res" ] && break; sleep 0.2; done
-	# Every loss, the ones at the very end included.
-	lost=$(awk -v sent="${sent:-0}" '{for (i = 1; i <= NF; i++) {split($i, kv, "="); v[kv[1]] = kv[2]}}
-		END {print v["lost_warmup"] + v["lost_after"] + sent - 1 - v["last_seq"]}' <<<"${res:-last_seq=-1 lost_warmup=0 lost_after=0}")
-	report "udp stream, 1316 B at 8 Mbit/s" 0 "$lost" "($res)"
+		portal-stream send -size $1 -rate $2 -dur $3 127.0.0.1:6000; pkill -x portal" | grep -oE 'sent=[0-9]+' | cut -d= -f2)
+	for _ in $(seq 100); do res=$(sh_in peer_a 'cat /tmp/stream') && [ -n "$res" ] && break; sleep 0.2; done
 	sh_in peer_a 'pkill portal; true'
+	res=${res:-received=0 corrupt=0 last_seq=-1 lost_warmup=0 lost_after=0}
+	echo "$res lost=$(awk -v sent="${sent:-0}" '{for (i = 1; i <= NF; i++) {split($i, kv, "="); v[kv[1]] = kv[2]}}
+		END {print v["lost_warmup"] + v["lost_after"] + sent - 1 - v["last_seq"]}' <<<"$res")"
 }
+
+kv() { grep -oE "(^| )$1=[^ ]+" | cut -d= -f2; } # kv KEY: a value from key=value input
 
 # Both senders below time from the first byte and print "BYTES MS".
 MEASURE='{ head -c 1 > /dev/null; s=$(date +%s%N); n=$(wc -c); e=$(date +%s%N); echo $n $(( (e - s) / 1000000 )); }'
@@ -249,13 +260,11 @@ perf() {
 	compare "20 ms RTT, 0.01% loss" pub_a peer_b 500000000
 	netem delay 25ms limit 100000
 	compare "50 ms RTT" pub_a peer_b 1000000000
-	netem delay 25ms loss 0.5% limit 100000
-	compare "50 ms RTT, 0.5% loss" pub_a peer_b 50000000
+	netem delay 25ms loss 0.2% limit 100000
+	compare "50 ms RTT, 0.2% loss" pub_a peer_b 200000000
 	netem_off
 }
 
-# netem ARGS: shape every interface of nat_b, so each direction between the
-# internet and peer_b is shaped exactly once (netem acts on egress only).
 netem() { sh_in nat_b "for d in \$(ls /sys/class/net | grep -v lo); do tc qdisc replace dev \$d root netem $*; done"; }
 netem_off() { sh_in nat_b "for d in \$(ls /sys/class/net | grep -v lo); do tc qdisc del dev \$d root 2>/dev/null; done; true"; }
 

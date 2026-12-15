@@ -6,7 +6,7 @@
 # NAT_PAIRS, the NAT pairs of the nat section;
 # FILE_MB, the transfer size; STREAM_S and STREAM_SIZE, the stream's length
 # in seconds and packet size; TIMEOUT (s) per run; PORTAL_LANES is passed
-# on to portal.
+# on to portal; RESULTS, where they go (out/results.tsv).
 #
 # Every tool runs its default transport with self-hosted servers, so nothing
 # leaves the machine. Results go to out/results.tsv and out/report.md.
@@ -17,7 +17,7 @@ mkdir -p out
 
 REPS=${REPS:-3}
 TOOLS=${TOOLS:-}
-SCENARIOS=${SCENARIOS:-"direct nat rtt10 rtt40 rtt100 rtt200 rtt10-loss0.1 rtt40-loss0.1 rtt100-loss0.1 rtt40-loss1 rtt100-loss1"}
+SCENARIOS=${SCENARIOS:-"direct nat rtt10 rtt40 rtt100 rtt200 rtt10-loss0.1 rtt40-loss0.1 rtt100-loss0.1 rtt40-loss0.2 rtt100-loss0.2"}
 GiB=1073741824
 FILE_MB=${FILE_MB:-256}
 PIPE_N=${PIPE_N:-16} # pipe size in 64 MiB chunks (nat section)
@@ -43,6 +43,33 @@ for s in $SCENARIOS; do
 	RELAY[$s]="delay 10ms"
 	ABOUT[$s]="${rtt} ms RTT${loss:+, $loss% loss}, 1 Gbit/s"
 done
+# Real-world profiles, public hosts: a bottleneck with its own queue (netem
+# rate, which keeps packets in order even with jitter; the limit counts
+# the packets in the delay line plus the buffer), jitter, and the loss left
+# after the link layer's own retries: none on wires, rare and in bursts on
+# radio (gemodel P R 1-H 1-K: into a burst with P, out with R, so bursts of
+# 1/R packets and P/R of them lost). B's side (the ACKs) only has its delay.
+#   fiber  12 ms RTT, 300 Mbit/s, ~20 ms buffer
+#   cable  30 ms RTT, ±2 ms, 50 Mbit/s, ~130 ms buffer (bufferbloat)
+#   wifi   25 ms RTT, ±5 ms, 80 Mbit/s, ~80 ms buffer, 0.05% loss in bursts of 5
+#   far    160 ms RTT (another continent), 200 Mbit/s, ~40 ms buffer, 0.01% loss
+declare -A PROFILE=(
+	[fiber]="delay 6ms rate 300mbit limit 700|delay 6ms"
+	[cable]="delay 15ms 2ms rate 50mbit limit 600|delay 15ms"
+	[wifi]="delay 12ms 5ms rate 80mbit loss gemodel 0.01% 20% 100% 0% limit 600|delay 13ms"
+	[far]="delay 80ms rate 200mbit loss 0.01% limit 2000|delay 80ms"
+)
+ABOUT+=([fiber]="fiber: 12 ms RTT, 300 Mbit/s, ~20 ms buffer"
+	[cable]="cable: 30 ms RTT, 50 Mbit/s, ~130 ms buffer"
+	[wifi]="Wi-Fi: 25 ms RTT ±5, 80 Mbit/s, 0.05% loss in bursts"
+	[far]="another continent: 160 ms RTT, 200 Mbit/s, 0.01% loss")
+for s in $SCENARIOS; do
+	[ -n "${PROFILE[$s]:-}" ] || continue
+	PAIR[$s]="pub_a pub_b"
+	LINK_A[$s]=${PROFILE[$s]%|*}
+	LINK_B[$s]=${PROFILE[$s]#*|}
+	RELAY[$s]="delay 10ms"
+done
 for s in $SCENARIOS; do [ -n "${PAIR[$s]:-}" ] || { echo "unknown scenario $s"; exit 2; }; done
 RELAYS="derp iroh croc wormhole"
 
@@ -56,7 +83,7 @@ sh_in() { dx -T "$1" sh -c "$2"; }
 hb() { docker exec "hb_$1" sh -c "$2"; } # hb SVC CMD: in SVC's hyperbeam sidecar
 want() { [ -z "$TOOLS" ] || [[ " $TOOLS " == *" $1 "* ]]; }
 now() { date +%s.%N; }
-results=out/results.tsv
+results=${RESULTS:-out/results.tsv}
 
 # Nodes that aren't behind a NAT get an unreachable default route: a lookup of
 # a real-internet host (croc asks icanhazip.com) fails at once instead of
@@ -94,7 +121,7 @@ shape() { # shape SVC NETEM...: netem on every interface of SVC (none: clear)
 	local svc=$1
 	shift
 	sh_in "$svc" "for d in \$(ls /sys/class/net | grep -v lo); do tc qdisc del dev \$d root 2>/dev/null
-		[ -n '$*' ] && tc qdisc add dev \$d root netem $* limit 100000; done; true"
+		[ -n '$*' ] && tc qdisc add dev \$d root netem $* $([[ " $* " == *" limit "* ]] || echo limit 100000); done; true"
 }
 
 scenario() {
@@ -106,7 +133,8 @@ scenario() {
 	# (kernel TCP, quic-go, Tailcat's data plane) sends packet by packet.
 	local off=on
 	XENV=("${BASE_XENV[@]}")
-	if [[ "${LINK_A[$s]:-}" == *loss* ]]; then
+	# A rate limit counts a batch as one packet in its queue: off too.
+	if [[ "${LINK_A[$s]:-}" == *loss* || -n "${PROFILE[$s]:-}" ]]; then
 		off=off
 		XENV+=(-e QUIC_GO_DISABLE_GSO=true -e TS_DEBUG_DISABLE_UDP_GSO=true)
 	fi
@@ -142,7 +170,7 @@ wait_code() { # wait_code SVC REGEX: the code/ticket/address from /tmp/lerr
 }
 
 record() { # record SECTION SCENARIO TOOL METRIC VALUE
-	printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> $results
+	printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$results"
 }
 
 median() { sort -g | awk '{a[NR]=$1} END {if (NR) print a[int((NR+1)/2)]; else print "-"}'; }

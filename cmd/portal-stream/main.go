@@ -6,8 +6,10 @@
 //	portal-stream recv [-tcp] [-dur D] [-warmup D] :PORT
 //
 // Each packet (UDP) or frame (TCP) carries a sequence number, the time it
-// was sent, the interval between packets and its size. The receiver prints
-// one line of key=value results: packets received, the highest sequence
+// was sent, the interval between packets and its size; the rest is filled
+// from the sequence number, so the receiver can tell a corrupted or
+// mixed-up packet. The receiver prints one line of key=value results:
+// packets received intact, those that weren't, the highest sequence
 // number, the losses within the warm-up and after it (up to that number:
 // compare it with the sender's "sent" for losses at the end), and the
 // one-way delay in ms after the warm-up. Sender and receiver must share a
@@ -15,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -85,6 +88,7 @@ func send(addr string, tcp bool, rate float64, size int, dur time.Duration) erro
 		for ; seq < total && time.Since(start) >= time.Duration(seq)*interval; seq++ {
 			binary.BigEndian.PutUint64(b, seq)
 			binary.BigEndian.PutUint64(b[8:], uint64(time.Now().UnixNano()))
+			fill(b[header:], seq)
 			if _, err := c.Write(b); err != nil && tcp {
 				return err
 			} // a UDP send error (e.g. no listener yet) is a lost packet
@@ -95,18 +99,42 @@ func send(addr string, tcp bool, rate float64, size int, dur time.Duration) erro
 	return nil
 }
 
+// fill writes the payload of packet seq: a splitmix64 sequence seeded by it.
+func fill(b []byte, seq uint64) {
+	x := seq
+	var w [8]byte
+	for i := 0; i < len(b); i += 8 {
+		x += 0x9e3779b97f4a7c15
+		z := (x ^ x>>30) * 0xbf58476d1ce4e5b9
+		z = (z ^ z>>27) * 0x94d049bb133111eb
+		binary.LittleEndian.PutUint64(w[:], z^z>>31)
+		copy(b[i:], w[:])
+	}
+}
+
 type stats struct {
-	warmup time.Duration
-	seen   map[uint64]bool
-	cut    uint64    // the first sequence number after the warm-up
-	delays []float64 // ms, after the warm-up
+	warmup  time.Duration
+	corrupt int
+	check   []byte
+	seen    map[uint64]bool
+	cut     uint64    // the first sequence number after the warm-up
+	delays  []float64 // ms, after the warm-up
 }
 
 func (s *stats) add(b []byte, now time.Time) {
 	seq := binary.BigEndian.Uint64(b)
 	sent := time.Unix(0, int64(binary.BigEndian.Uint64(b[8:])))
 	interval := time.Duration(binary.BigEndian.Uint32(b[16:]))
-	if s.seen[seq] || interval == 0 {
+	if int(binary.BigEndian.Uint32(b[20:])) != len(b) || interval == 0 {
+		s.corrupt++
+		return
+	}
+	s.check = slices.Grow(s.check[:0], len(b)-header)[:len(b)-header]
+	if fill(s.check, seq); !bytes.Equal(s.check, b[header:]) {
+		s.corrupt++
+		return
+	}
+	if s.seen[seq] {
 		return
 	}
 	s.seen[seq] = true
@@ -158,7 +186,7 @@ func recv(addr string, tcp bool, dur, warmup time.Duration) error {
 			if start.IsZero() {
 				start = time.Now()
 			}
-			s.add(b, time.Now())
+			s.add(b[:size], time.Now())
 		}
 	} else {
 		ua, err := net.ResolveUDPAddr("udp", addr)
@@ -215,6 +243,6 @@ func (s *stats) print() {
 		}
 		return s.delays[min(len(s.delays)-1, int(p*float64(len(s.delays))))]
 	}
-	fmt.Printf("received=%d last_seq=%d lost_warmup=%d lost_after=%d delay_p50=%.2f delay_p99=%.2f delay_max=%.2f\n",
-		len(s.seen), last, early, late, q(0.5), q(0.99), q(1))
+	fmt.Printf("received=%d corrupt=%d last_seq=%d lost_warmup=%d lost_after=%d delay_p50=%.2f delay_p99=%.2f delay_max=%.2f\n",
+		len(s.seen), s.corrupt, last, early, late, q(0.5), q(0.99), q(1))
 }

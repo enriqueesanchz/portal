@@ -521,4 +521,7 @@ scenario disables offloads and GSO on both ends.
   to plain TCP (kernel CUBIC, default buffers, no encryption) on the same
   paths, with netem latency and loss on the NAT router, so results are read
   as a ratio on whatever machine runs them.
+* **Real-world profiles** (`SCENARIOS="fiber cable wifi far"
+  test/bench/run.sh`) put every tool behind a bottleneck with its own
+  queue, in-order jitter and rare bursty loss; `make report` draws them.
 * `go test -tags realdht ./internal/dht` exercises the public DHT.
