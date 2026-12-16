@@ -1,6 +1,6 @@
-# Git hooks, run with prek (https://github.com/j178/prek): `prek install`
-# once, then they run on every commit; `prek run --all-files` checks
-# everything. Go and shell checks run in the dev container, like every make
+# Git hooks, run with prek (https://github.com/j178/prek): `prek install
+# --hook-type pre-commit --hook-type pre-push` once, then commits are linted
+# and pushes tested; `prek run --all-files` checks everything. Go and shell checks run in the dev container, like every make
 # target.
 repos:
   - repo: builtin
