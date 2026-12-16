@@ -15,7 +15,7 @@ x-node: &node
   init: true
   cap_add: [NET_ADMIN]
   environment:
-    PORTAL_STUN: ${INET:-203.0.113}.10:3478,${INET:-203.0.113}.10:3479
+    PORTAL_STUN: ${INET:-203.0.113}.10:3478,${INET:-203.0.113}.10:3479,${INET:-203.0.113}.10:3480
     PORTAL_DHT: ${INET:-203.0.113}.10:6881
 
 x-net: &net

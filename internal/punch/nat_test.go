@@ -19,6 +19,10 @@ func TestClassify(t *testing.T) {
 		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:4001")}, Symmetric, 1},
 		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:3998")}, Symmetric, -2},
 		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:51234")}, SymmetricRandom, 0},
+		{[]netip.AddrPort{ap("1.2.3.4:4000"), ap("1.2.3.4:4002"), ap("1.2.3.4:4005")}, Symmetric, 3},
+		// Random ports that happen to land close: every step must be small.
+		{[]netip.AddrPort{ap("1.2.3.4:30000"), ap("1.2.3.4:51234"), ap("1.2.3.4:51250")}, SymmetricRandom, 0},
+		{[]netip.AddrPort{ap("1.2.3.4:51234"), ap("1.2.3.4:51250"), ap("1.2.3.4:30000")}, SymmetricRandom, 0},
 	}
 	for _, c := range cases {
 		if n := classify(c.mapped, 4000, local); n.Kind != c.kind || n.Delta != c.delta {

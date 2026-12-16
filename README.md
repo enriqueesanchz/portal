@@ -202,7 +202,7 @@ B$ portal <ticket> | zstd -d | tar x
   into.
 
 ## How it works
-1. **STUN.** One UDP socket learns its public ip:port and NAT type from 2+
+1. **STUN.** One UDP socket learns its public ip:port and NAT type from 3
    STUN servers.
 2. **DHT.** The ticket is 256 random bits. Both sides derive keys and a
    Mainline DHT slot from it, and exchange their encrypted candidate

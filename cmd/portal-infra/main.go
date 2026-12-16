@@ -14,7 +14,7 @@ import (
 )
 
 func main() {
-	stunAddrs := flag.String("stun", ":3478,:3479", "comma-separated STUN listen addresses")
+	stunAddrs := flag.String("stun", ":3478,:3479,:3480", "comma-separated STUN listen addresses")
 	dhtAddr := flag.String("dht", ":6881", "DHT node listen address (empty to disable)")
 	flag.Parse()
 

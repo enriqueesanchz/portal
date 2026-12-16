@@ -16,7 +16,7 @@ x-node: &node
   extra_hosts: [tailcat.dev:203.0.113.11]
   tmpfs: [/data:size=1300m]
   environment:
-    PORTAL_STUN: 203.0.113.10:3478,203.0.113.10:3479
+    PORTAL_STUN: 203.0.113.10:3478,203.0.113.10:3479,203.0.113.10:3480
     PORTAL_DHT: 203.0.113.10:6881
     # Tailcat (and croc's Tailcat transport) use our DERP server over HTTP.
     TAILCAT_DERPMAP_URL: http://203.0.113.11:8080/derpmap.json

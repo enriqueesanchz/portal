@@ -50,7 +50,8 @@ type NAT struct {
 }
 
 // maxSequentialDelta separates sequential port allocation from random: a
-// random NAT lands this close with probability ~128/64511.
+// random NAT lands this close with probability ~128/64511, so every step
+// must be: one in ~500 random NATs would pass a single step.
 const maxSequentialDelta = 64
 
 // ErrUDPBlocked means no STUN server answered.
@@ -100,10 +101,13 @@ func classify(mapped []netip.AddrPort, port uint16, local []netip.Addr) NAT {
 		n.Kind = Unknown
 	case !allEqual(mapped):
 		n.Kind = SymmetricRandom
-		d := int(last.Port()) - int(mapped[len(mapped)-2].Port())
-		if d != 0 && d >= -maxSequentialDelta && d <= maxSequentialDelta {
-			n.Kind, n.Delta = Symmetric, int16(d)
+		d := 0
+		for i := 1; i < len(mapped); i++ {
+			if d = int(mapped[i].Port()) - int(mapped[i-1].Port()); d == 0 || d < -maxSequentialDelta || d > maxSequentialDelta {
+				return n
+			}
 		}
+		n.Kind, n.Delta = Symmetric, int16(d)
 	}
 	return n
 }
