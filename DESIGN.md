@@ -373,13 +373,14 @@ Path MTU discovery raises the size from there.
 
 ## Lanes: parallel connections
 
-quic-go only implements NewReno congestion control and can't plug in
-another. NewReno halves its window on every loss event and grows it by one
-packet per round trip, so on a long path with a little random loss (Wi-Fi,
-busy links) one connection is stuck far below the link rate. Kernel TCP
-(CUBIC) recovers faster, and tools like croc open several TCP streams.
+quic-go only implements NewReno congestion control. NewReno cuts its
+window to 70% on every loss event and grows it by one packet per round
+trip, so on a long path with a little loss one connection stays far below
+the link rate. Kernel TCP (CUBIC) recovers faster, and transfer tools often
+open several TCP streams. Lanes cover that, and spread the work over CPU
+cores.
 
-Throughput under random loss grows about linearly with the number of
+Throughput under loss grows about linearly with the number of
 independent controllers. So the joiner opens up to `--lanes` (default 8,
 max 16) QUIC connections in total, called *lanes*, from the same socket to
 the same punched address. They need no new hole punching: the NAT mapping
@@ -406,9 +407,8 @@ is the same 5-tuple, and QUIC tells them apart by connection ID.
   lane adds its stream once it's up, so lanes don't delay the first byte.
   At the end of input every stream gets an end frame (`seq` = number of
   chunks, `len` 0), so the receiver never needs to know how many streams
-  there will be. Each
-  sender takes the next chunk from shared input, so a faster lane takes
-  more. The receiver reorders by `seq`, with a window of 256 chunks. A
+  there will be. Each sender takes the next chunk from shared input, so a
+  faster lane takes more. The receiver reorders by `seq`, with a window of 256 chunks. A
   lane blocks while its chunk is beyond the window. That can't deadlock:
   each lane delivers its own chunks in order, so the chunk that's missing
   sits at the head of some lane, and that lane isn't blocked.
@@ -421,9 +421,9 @@ is the same 5-tuple, and QUIC tells them apart by connection ID.
 
 Trade-off: on a shared bottleneck, eight Reno lanes take about as much as
 two CUBIC TCP flows, comparable to multi-stream transfer tools. The default
-is 8 because the bench shows the lossy transfer clearly faster than with 4
-and no cost on clean links, where encryption and copying on the CPU are
-the limit. `--lanes 1` on either side turns them off.
+is 8: with 0.1% loss, 4 lanes are nearly as fast, but at 1% loss 8 lanes
+take half the time, and lanes cost nothing on clean links. `--lanes 1` on
+either side turns them off.
 
 Measuring this needs care. netem drops whole GSO/TSO batches, which looks
 like burst loss and penalizes every tool unfairly, so the lossy bench
