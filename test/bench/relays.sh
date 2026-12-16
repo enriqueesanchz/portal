@@ -33,15 +33,11 @@ iroh)
 	exec iroh-relay --dev
 	;;
 croc)
-	qft helper 4277 >/dev/null 2>&1 & # qft's rendezvous helper
 	exec croc relay --host "$ip"
 	;;
 wormhole)
 	twist transitrelay --port=tcp:4001 &
 	exec twist wormhole-mailbox --port=tcp:4000
-	;;
-headscale)
-	exec sleep infinity # see bench run.sh: configured on demand
 	;;
 *)
 	echo "relays.sh: unknown role $1" >&2

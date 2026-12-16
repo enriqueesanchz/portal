@@ -3,9 +3,9 @@
 //	go run ./test/bench/report bench.tsv ... > report.html
 //
 // Each file holds what test/bench/run.sh records, five fields a line
-// (section, scenario, tool, metric, value): the real-world profiles with
-// every tool, and the earlier fixed paths and NAT pairs. The page
-// (page.html) draws itself from them, embedded as JSON.
+// (section, scenario, tool, metric, value): the real-world profiles and
+// the NAT pairs. The page (page.html) draws itself from them, embedded as
+// JSON.
 package main
 
 import (

@@ -104,47 +104,34 @@ details summary { cursor: pointer; font-weight: 600; }
 <p class="sub">Simulated links with realistic bottlenecks, jitter and loss. Median of repeated runs.</p>
 <div class="gallery" id="real" data-prefix="R"></div>
 
-<h3 class="section">Fixed paths and NAT traversal</h3>
-<p class="sub">1 Gbit/s link with added RTT and loss, and every pair of NAT types.</p>
-<div class="gallery" id="gallery"></div>
+<h3 class="section">NAT traversal</h3>
+<p class="sub">Both peers behind NAT routers: host's NAT ↔ joiner's NAT.</p>
+<div class="gallery" id="nat" data-prefix="N"></div>
 <div id="tip"></div>
 </div>
 <script>
-// Loss above MAX_LOSS % isn't realistic (Wi-Fi's residual loss, after its
-// own retries, stays near 0.1%): bench paths with more are left out.
-const MAX_LOSS = 0.2;
-// Fixed-spec bench lines (test/bench/run.sh): [section, scenario, tool, metric, value].
-// Scenarios: direct (public hosts), nat (behind NATs), rttN[-lossL] (public
-// hosts, N ms RTT, L% loss per packet).
+// test/bench/run.sh's lines: [section, scenario, tool, metric, value]; the
+// scenario is a profile (fiber, cable...) or, in the nat section, a NAT
+// pair (host's:joiner's).
 const BENCH_ALL = __BENCH__;
 // sendme and dumbpipe are both iroh: one entry, "iroh", takes the better of
 // the two on each cell (only dumbpipe forwards a port).
 const isIroh = t => t === "sendme" || t === "dumbpipe";
 const BENCH = (() => {
-  const kept = BENCH_ALL.filter(b => b[0] === "nat" || !/-loss/.test(b[1]) || parseFloat(b[1].split("-loss")[1]) <= MAX_LOSS);
   const best = new Map();
-  for (const b of kept.filter(b => isIroh(b[2]))) {
+  for (const b of BENCH_ALL.filter(b => isIroh(b[2]))) {
     const k = [b[0], b[1], b[3]].join("|"), o = best.get(k), v = parseFloat(b[4]), ov = o ? parseFloat(o[4]) : NaN;
-    if (!o || (Number.isFinite(v) && (!Number.isFinite(ov) || (b[3] === "MBps" ? v > ov : v < ov)))) best.set(k, b);
+    if (!o || (Number.isFinite(v) && (!Number.isFinite(ov) || v < ov))) best.set(k, b);
   }
-  return kept.filter(b => !isIroh(b[2])).concat([...best.values()].map(b => [b[0], b[1], "iroh", b[3], b[4]]));
+  return BENCH_ALL.filter(b => !isIroh(b[2])).concat([...best.values()].map(b => [b[0], b[1], "iroh", b[3], b[4]]));
 })();
-const SCENS = ["direct", "nat", "rtt10", "rtt10-loss0.1", "rtt40", "rtt40-loss0.1", "rtt40-loss0.2", "rtt100", "rtt100-loss0.1", "rtt100-loss0.2", "rtt200"];
-const scenPath = s => { const m = s.match(/^rtt(\d+)(?:-loss([\d.]+))?$/); return m ? { rtt: +m[1], loss: +(m[2] || 0) } : { rtt: 0, loss: 0 }; };
-const scenName = s => s === "direct" ? "public hosts, LAN" : s === "nat" ? "behind NATs, LAN"
-  : `${scenPath(s).rtt} ms` + (scenPath(s).loss ? `, ${scenPath(s).loss}% loss` : "");
-// bench(section, metric): the numeric lines, with the path drawn from the scenario.
+// bench(section, metric): the numeric lines.
 const bench = (sec, metric) => BENCH.filter(b => b[0] === sec && b[3] === metric && Number.isFinite(parseFloat(b[4])))
-  .map(([, scenario, tool, , v]) => ({ sec, scenario, tool, metric, v: +v, ...scenPath(scenario) }));
+  .map(([, scenario, tool, , v]) => ({ sec, scenario, tool, metric, v: +v }));
 const benchVal = (sec, scenario, tool, metric) => { const b = BENCH.find(b => b[0] === sec && b[1] === scenario && b[2] === tool && b[3] === metric); return b ? b[4] : undefined; };
-const benchTip = (b, v, what) => [[v, what], [b.tool, ""], [b.sec === "nat" ? b.scenario.replace(":", " ↔ ") : scenName(b.scenario), b.sec === "nat" ? "host ↔ joiner NAT" : "fixed path"]];
 const NS = "http://www.w3.org/2000/svg";
 const $ = id => document.getElementById(id);
-const failed = r => r.got !== r.want;
-const rtt = r => 2 * +r.delay_ms;
-const udpLoss = r => 100 * r.udp_lost / r.udp_sent;
 const fmtN = n => n.toLocaleString("en-US");
-const fmtB = b => { b = +b; return b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(0) + " kB" : b + " B"; };
 const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : NaN; };
 
 function el(name, attrs = {}, parent) {
@@ -205,21 +192,14 @@ function bar(svg, x, y, w, h, color) { // horizontal, rounded data-end
   el("path", { d: `M${x},${y}h${w - r}a${r},${r} 0 0 1 ${r},${r}v${h - 2 * r}a${r},${r} 0 0 1 -${r},${r}h-${w - r}z`, fill: color }, svg);
 }
 
-// The parameters drawn; key gives a row's value (null: not applicable).
-
-// Filters.
 function render() {
-  tiles(); realGallery(); benchGallery();
+  tiles(); realGallery(); natGallery();
 }
-
-// ---- Gallery ---------------------------------------------------------
-const transfers = rows => rows.filter(r => r.work === "transfer" && r.got === "ok" && !failed(r) && +r.data_ms > 0);
-const mbpsT = r => (+r.bytes + +r.back) * 8 / (+r.data_ms / 1000) / 1e6;
 
 const counters = {}; // per gallery prefix
 function card(title, sub, legend, wide, into) {
   const c = document.createElement("div"); c.className = wide ? "card wide" : "card";
-  const h = document.createElement("h2"); const n = document.createElement("span"); n.className = "n"; const pre = (into || $("gallery")).dataset.prefix || "#"; counters[pre] = (counters[pre] || 0) + 1; n.textContent = pre + counters[pre];
+  const h = document.createElement("h2"); const n = document.createElement("span"); n.className = "n"; const pre = (into || $("nat")).dataset.prefix || "#"; counters[pre] = (counters[pre] || 0) + 1; n.textContent = pre + counters[pre];
   h.append(n, document.createTextNode(title));
   const p = document.createElement("p"); p.className = "sub"; p.textContent = sub;
   c.append(h, p);
@@ -229,36 +209,19 @@ function card(title, sub, legend, wide, into) {
     c.appendChild(l);
   }
   const body = document.createElement("div"); c.appendChild(body);
-  (into || $("gallery")).appendChild(c);
+  (into || $("nat")).appendChild(c);
   return body;
 }
 function empty(box, what = "No data in this selection.") { const p = document.createElement("p"); p.className = "note"; p.textContent = what; box.appendChild(p); }
 
-// The fixed-spec bench (test/bench): the same paths for every tool, so the
-// points sit on a grid rather than scattered.
-function benchGallery() {
-  if (!BENCH.length) return;
-  const sub = s => s;
-  const cats = SCENS.filter(s => BENCH.some(b => b[1] === s));
-  const tipV = (unit, what) => p => benchTip(p, `${fmtN(+p.v.toFixed(p.v < 10 ? 2 : 1))} ${unit}`, what);
-  const ptsOf = (sec, metric, f = () => true) => bench(sec, metric).filter(f).map(b => ({ ...b, cat: b.scenario }));
-  const four = { tcp: "var(--pass)", portal: "var(--series-1)", tailcat: "var(--series-2)", iroh: "var(--series-3)" };
-  const fourL = [["plain TCP", "var(--pass)"], ["portal", "var(--series-1)"], ["tailcat", "var(--series-2)"], ["iroh", "var(--series-3)"]];
-
-  // Ordered stream over TCP tunnels.
-  { const b = card("Stream through a TCP tunnel, p99 delay", sub("8 Mbit/s. Left is better. Log scale."), fourL);
-    dotplot(b, cats, ptsOf("stream", "delay_p99_ms", p => p.tool in four), { kind: "log", xlab: "p99 one-way delay, ms", tools: Object.keys(four),
-      color: p => four[p.tool], tip: p => tipV("ms", "p99 one-way delay")(p).concat([[`${benchVal("stream", p.scenario, p.tool, "loss_pct")}%`, "counted lost"]]), catFmt: scenName }); }
-
-  // Forwarded TCP port.
-  { const b = card("TCP tunnel throughput", sub("Right is better. Log scale."), fourL);
-    dotplot(b, cats, ptsOf("forward", "MBps"), { kind: "log", xlab: "MB/s", tools: Object.keys(four),
-      color: p => four[p.tool] || "var(--pass)", tip: tipV("MB/s", "iperf3"), catFmt: scenName }); }
+// NAT pairs (test/bench/run.sh nat): which path each tool gets, and how
+// long the transfer takes.
+function natGallery() {
+  if (!BENCH.some(b => b[0] === "nat")) return;
   // NAT pairs.
   const NATS = ["full-cone", "restricted-cone", "port-restricted", "symmetric", "symmetric-random"];
   const nshort = n => ({ "full-cone": "full", "restricted-cone": "restricted", "port-restricted": "port-restr.", symmetric: "symmetric", "symmetric-random": "sym-random" })[n];
-  const pair = p => p.scenario.split(":");
-  { const b = card("NAT pairs: who gets a direct path", sub("Rows: host's NAT. Columns: joiner's NAT."),
+  { const b = card("NAT pairs: who gets a direct path", "Rows: host's NAT. Columns: joiner's NAT.",
       [["direct", "var(--series-1)"], ["partly direct", "var(--series-2)"], ["relayed", "var(--pass)"], ["failed", "var(--critical)"]]);
     const tools = ["portal", "tailcat", "croc", "wormhole"], cs = 13, g = 2, gw = 5 * (cs + g), L = 0, T = 16;
     const W = tools.length * (gw + 14), H = T + gw + 4;
@@ -274,12 +237,13 @@ function benchGallery() {
       }));
     });
   }
-  { const b = card("NAT pairs: time to connect", sub("Host ↔ joiner. Left is better. Log scale."),
+  { const b = card("NAT pairs: time to deliver the data", "Seconds, connecting included. Host ↔ joiner. Left is better. Log scale.",
       [["portal", "var(--series-1)"], ["tailcat", "var(--series-2)"], ["croc", "var(--series-3)"], ["wormhole", "var(--pass)"]]);
     const col = { portal: "var(--series-1)", tailcat: "var(--series-2)", croc: "var(--series-3)", wormhole: "var(--pass)" };
-    const pairs = NATS.flatMap(a => NATS.map(c => `${a}:${c}`));
+    const pairs = NATS.flatMap(a => NATS.map(c => `${a}:${c}`)).filter(p => BENCH.some(b => b[0] === "nat" && b[1] === p));
+    const tip = p => [[`${fmtN(+p.v.toFixed(p.v < 10 ? 2 : 1))} s`, "end to end"], [p.tool, ""], [p.scenario.replace(":", " ↔ "), "host ↔ joiner NAT"]];
     dotplot(b, pairs, bench("nat", "seconds").map(p => ({ ...p, cat: p.scenario })), { kind: "log", xlab: "seconds", rh: 16, L: 150, tools: Object.keys(col),
-      color: p => col[p.tool] || "var(--pass)", tip: tipV("s", "to connect"), catFmt: c => c.split(":").map(nshort).join(" ↔ ") }); }
+      color: p => col[p.tool] || "var(--pass)", tip, catFmt: c => c.split(":").map(nshort).join(" ↔ ") }); }
 }
 
 // dotplot: one line per category, a dot per point along x (lin, sqrt or log).
@@ -319,7 +283,7 @@ function dotplot(box, cats, pts, o) {
 const PROFS = [["fiber", "Fiber", "12 ms · 300 Mbit/s", 300], ["cable", "Cable", "30 ms · 50 Mbit/s", 50],
   ["wifi", "Wi-Fi", "25 ms · 80 Mbit/s · 0.05% loss", 80],
   ["far", "Another continent", "160 ms · 200 Mbit/s · 0.01% loss", 200]];
-const OTHERS = ["tailcat", "croc", "wormhole", "iroh", "hyperbeam", "qft"];
+const OTHERS = ["tailcat", "croc", "wormhole", "iroh"];
 const raw = (sec, scen, tool, metric) => benchVal(sec, scen, tool, metric);
 const num = v => { const n = parseFloat(v); return Number.isFinite(n) && !/^[<>]/.test(String(v)) ? n : null; };
 
@@ -348,7 +312,7 @@ const inReal = sec => PROFS.filter(p => BENCH.some(b => b[0] === sec && b[1] ===
 function perProfile(into, title, subText, sec, metric, tools, o) {
   const b = card(title, subText, [[o.hero || "portal", "var(--series-1)"], ["the other tools", "var(--pass)"]], true, into);
   const ps = inReal(sec);
-  if (!ps.length) return empty(b, "Not measured yet: SCENARIOS=\"fiber cable wifi far\" test/bench/run.sh.");
+  if (!ps.length) return empty(b, "Not measured yet: test/bench/run.sh.");
   const wrap = document.createElement("div"); wrap.className = "facets"; b.appendChild(wrap);
   for (const p of ps) {
     const d = document.createElement("div"); wrap.appendChild(d); profTitle(d, p);
@@ -384,7 +348,6 @@ function realGallery() {
     "connect", "seconds", ["portal", ...OTHERS], { fmt: v => v.toFixed(2) + " s", what: "to connect and send 64 KiB" });
   perProfile(box, "Stream through a TCP tunnel: worst delay", "8 Mbit/s video-like stream, p99 one-way delay. Shorter is better.",
     "stream", "delay_p99_ms", ["portal", "tcp", "tailcat", "iroh"], { fmt: v => fmtN(+v.toPrecision(3)) + " ms", what: "p99 one-way delay" });
-
 }
 
 render();

@@ -42,9 +42,11 @@ shell:
 	$(DEV) sh
 e2e:
 	test/e2e/run.sh
-# make report: test/bench/out/report.html from the bench's results
+# make report [REPORT_IN="FILE..."]: test/bench/out/report.html from one
+# or more of run.sh's result files.
+REPORT_IN ?= test/bench/out/results.tsv
 report:
-	$(DEV) sh -c 'go run ./test/bench/report test/bench/out/real.tsv test/bench/out/fixed.tsv > test/bench/out/report.html'
+	$(DEV) sh -c 'go run ./test/bench/report $(REPORT_IN) > test/bench/out/report.html'
 # compare portal with similar tools (test/bench); fetches them first.
 compare-tools:
 	$(DEV) test/bench/tools.sh

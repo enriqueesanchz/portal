@@ -4,7 +4,7 @@
 #
 #   peer_a ── lan_a ── nat_a ──┐
 #                              ├── internet ── infra (STUN, DHT), pub_a, pub_b
-#   peer_b ── lan_b ── nat_b ──┘               derp, iroh, croc, wormhole, headscale
+#   peer_b ── lan_b ── nat_b ──┘               derp, iroh, croc, wormhole
 name: portal-bench
 
 x-node: &node
@@ -60,10 +60,6 @@ services:
     <<: *node
     command: /bench/relays.sh wormhole
     networks: {internet: {ipv4_address: 203.0.113.14}}
-  headscale:
-    <<: *node
-    command: /bench/relays.sh headscale
-    networks: {internet: {ipv4_address: 203.0.113.15}}
   nat_a:
     <<: *node
     command: nat.sh router ${NAT_A:-port-restricted}
