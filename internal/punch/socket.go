@@ -104,6 +104,10 @@ func (s *Socket) Close() error {
 	s.cancel()
 	err := s.Transport.Close()
 	<-s.done
+	// quic-go only closes sockets it created itself.
+	if cerr := s.conn.Close(); err == nil {
+		err = cerr
+	}
 	return err
 }
 

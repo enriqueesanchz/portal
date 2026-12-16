@@ -32,7 +32,11 @@ const (
 )
 
 func (k Kind) String() string {
-	return [...]string{"unknown", "open", "cone", "symmetric (sequential ports)", "symmetric (random ports)"}[k]
+	names := [...]string{"unknown", "open", "cone", "symmetric (sequential ports)", "symmetric (random ports)"}
+	if int(k) >= len(names) {
+		return fmt.Sprintf("kind %d", k)
+	}
+	return names[k]
 }
 
 // IsSymmetric reports whether a new port is used for every destination.

@@ -88,6 +88,9 @@ type pacer struct {
 
 // next returns the range of items due now.
 func (p *pacer) next(now time.Time) (lo, hi int) {
+	if p.start.IsZero() {
+		p.start = now
+	}
 	if p.pos >= p.n && now.Sub(p.start) >= p.period {
 		p.pos, p.start = 0, now
 	}
