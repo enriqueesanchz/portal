@@ -84,6 +84,9 @@ func decode(b []byte) (Record, error) {
 	r.Burned = b[1]&flagBurned != 0
 	r.Created = time.Unix(int64(binary.BigEndian.Uint64(b[2:10])), 0)
 	r.Peer.NAT.Kind = punch.Kind(b[10])
+	if r.Peer.NAT.Kind > punch.SymmetricRandom {
+		return r, errBadRecord
+	}
 	r.Peer.NAT.Delta = int16(binary.BigEndian.Uint16(b[11:13]))
 	b = b[13:]
 	var err error
@@ -128,7 +131,6 @@ type Exchange struct {
 	aead  cipher.AEAD
 }
 
-// NewExchange binds a store to a ticket's keys.
 // Preparer is implemented by stores that can do the slow part of a Put,
 // finding where the value goes, before the value is known.
 type Preparer interface {
@@ -144,6 +146,7 @@ func (e *Exchange) Prepare(ctx context.Context, role ticket.Role) error {
 	return p.Prepare(ctx, e.keys.Slot(role).Public().(ed25519.PublicKey))
 }
 
+// NewExchange binds a store to a ticket's keys.
 func NewExchange(store Store, keys ticket.Keys) *Exchange {
 	block, _ := aes.NewCipher(keys.Record[:])
 	aead, _ := cipher.NewGCM(block)
