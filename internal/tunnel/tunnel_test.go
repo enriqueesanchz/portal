@@ -65,8 +65,12 @@ func pair(tb testing.TB, hostCfg, joinCfg connect.Config) (host, join *connect.S
 
 // TestPipeBothWays also runs the pipe striped over several lanes.
 func TestPipeBothWays(t *testing.T) {
+	t.Parallel()
 	for _, lanes := range []int{1, 4} {
-		t.Run(fmt.Sprint(lanes, " lanes"), func(t *testing.T) { testPipe(t, lanes) })
+		t.Run(fmt.Sprint(lanes, " lanes"), func(t *testing.T) {
+			t.Parallel()
+			testPipe(t, lanes)
+		})
 	}
 }
 
@@ -112,6 +116,7 @@ func (f failingReader) Read(p []byte) (int, error) {
 // A failure to read the input must not pass for its end: the peer would
 // take what it got for the whole stream.
 func TestInputError(t *testing.T) {
+	t.Parallel()
 	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{})
 	if herr != nil || jerr != nil {
 		t.Fatalf("connect: host %v, join %v", herr, jerr)
@@ -130,25 +135,39 @@ func TestInputError(t *testing.T) {
 }
 
 func TestConfirm(t *testing.T) {
-	var codes [2]string
-	prompt := func(i int, answer bool) connect.Prompter {
-		return func(_ netip.Addr, code string) (bool, error) { codes[i] = code; return answer, nil }
+	t.Parallel()
+	// prompt answers for one side and keeps the code it was shown.
+	prompt := func(code *string, answer bool) connect.Prompter {
+		return func(_ netip.Addr, c string) (bool, error) { *code = c; return answer, nil }
 	}
-	_, _, herr, jerr := pair(t, connect.Config{Confirm: true, Prompt: prompt(0, true)}, connect.Config{Prompt: prompt(1, true)})
-	if herr != nil || jerr != nil || codes[0] == "" || codes[0] != codes[1] {
-		t.Fatalf("host %v, join %v, codes %q", herr, jerr, codes)
-	}
-	_, _, herr, jerr = pair(t, connect.Config{Confirm: true, Prompt: prompt(0, true)}, connect.Config{Prompt: prompt(1, false)})
-	if !errors.Is(herr, connect.ErrRejected) || !errors.Is(jerr, connect.ErrRejected) {
-		t.Fatalf("rejected code: host %v, join %v", herr, jerr)
-	}
-	_, _, herr, jerr = pair(t, connect.Config{Prompt: prompt(0, true)}, connect.Config{Confirm: true})
-	if !errors.Is(herr, connect.ErrRejected) || !errors.Is(jerr, connect.ErrRejected) {
-		t.Fatalf("no terminal: host %v, join %v", herr, jerr)
-	}
+	t.Run("same code", func(t *testing.T) {
+		t.Parallel()
+		var hc, jc string
+		_, _, herr, jerr := pair(t, connect.Config{Confirm: true, Prompt: prompt(&hc, true)}, connect.Config{Prompt: prompt(&jc, true)})
+		if herr != nil || jerr != nil || hc == "" || hc != jc {
+			t.Fatalf("host %v, join %v, codes %q %q", herr, jerr, hc, jc)
+		}
+	})
+	t.Run("rejected", func(t *testing.T) {
+		t.Parallel()
+		var hc, jc string
+		_, _, herr, jerr := pair(t, connect.Config{Confirm: true, Prompt: prompt(&hc, true)}, connect.Config{Prompt: prompt(&jc, false)})
+		if !errors.Is(herr, connect.ErrRejected) || !errors.Is(jerr, connect.ErrRejected) {
+			t.Fatalf("host %v, join %v", herr, jerr)
+		}
+	})
+	t.Run("no terminal", func(t *testing.T) {
+		t.Parallel()
+		var hc string
+		_, _, herr, jerr := pair(t, connect.Config{Prompt: prompt(&hc, true)}, connect.Config{Confirm: true})
+		if !errors.Is(herr, connect.ErrRejected) || !errors.Is(jerr, connect.ErrRejected) {
+			t.Fatalf("host %v, join %v", herr, jerr)
+		}
+	})
 }
 
 func TestForwardTCPAndUDP(t *testing.T) {
+	t.Parallel()
 	host, join, herr, jerr := pair(t, connect.Config{Lanes: 3}, connect.Config{Lanes: 8})
 	if herr != nil || jerr != nil {
 		t.Fatalf("connect: host %v, join %v", herr, jerr)
