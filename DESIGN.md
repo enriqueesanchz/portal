@@ -547,7 +547,7 @@ scenario disables offloads and GSO on both ends.
   may be lost), reuse of a burned ticket, and routers that forward ports on
   request.
 * **Benchmarks** (`make compare`, `test/bench`) put portal next to similar
-  tools on fixed paths, every NAT pair, and real-world profiles: a
-  bottleneck with its own queue, in-order jitter and rare bursty loss.
+  tools on real-world profiles (a bottleneck with its own queue, in-order
+  jitter and rare bursty loss) and across NAT pairs.
   `make report` draws them. See [BENCHMARK.md](BENCHMARK.md).
 * `go test -tags realdht ./internal/dht` exercises the public DHT.
