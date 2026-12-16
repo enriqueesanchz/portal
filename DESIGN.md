@@ -1,7 +1,7 @@
 # Design
 
-This document explains *why* portal is built the way it is. The README covers
-*what* it does.
+This document explains *why* portal is built the way it is. The README
+covers *what* it does.
 
 ## Layout
 
@@ -20,12 +20,16 @@ internal/connect        Host/Join: STUN → DHT → punching → QUIC → auth
 internal/tunnel         data plane: pipe, TCP and UDP forwarding
 internal/cli            flags, FIFO mode, terminal prompt, exit codes
 test/e2e                docker compose topology with NAT routers
+test/bench              portal next to similar tools on shaped links
+docker                  the dev container every make target runs in
 ```
 
-Dependencies flow downwards: `cli → connect, tunnel → punch, rendezvous,
-portmap → dht, stun, ticket`. The only third-party code is quic-go and its
-`golang.org/x` modules; cryptography, HKDF, Ed25519 and the hybrid key
-exchange come from the standard library.
+Dependencies flow downwards: `cli → connect → rendezvous → punch → stun,
+ticket`, with `connect` also using `portmap`. `cli` hands `connect` the DHT
+client (`dht`) as the rendezvous store, and `tunnel` needs nothing but the
+QUIC connection that `connect` returns. The only third-party code is quic-go
+and its `golang.org/x` modules; cryptography, HKDF, Ed25519 and the hybrid
+key exchange come from the standard library.
 
 ## One socket for everything
 
@@ -63,31 +67,34 @@ messages can never be reflected back at it.
 ## Rendezvous through the Mainline DHT
 
 Each role owns one BEP 44 mutable slot. The record (NAT kind, port delta,
-public mapping, LAN addresses, ticket creation time, "burned" flag) is
+public mapping, forwarded port, LAN addresses, ticket creation time,
+"burned" flag) is
 AES-GCM encrypted with the role name as associated data, so the DHT stores
 only ciphertext and a record can't be replayed into the other slot. The
 sequence number is a microsecond timestamp, so later records (the burned
 marker) always win.
 
 Why a home-grown DHT client instead of a library: portal only needs
-`get`/`put` of mutable items, read-only (BEP 43). The client is ~300 lines,
-has no dependencies, and does two things generic libraries don't:
+`get`/`put` of mutable items, read-only (BEP 43). The client is a few
+hundred lines, has no dependencies, and does what generic libraries don't:
 
 * **Cheap polling.** Each side polls the other's slot every 250 ms, since
-  the host can't connect before it sees the joiner's record. After one
-  full lookup (~100 packets, ~6 s on the real DHT) the client remembers the
-  k closest nodes and their write tokens, and later `Get`s ask 3 of those
-  in turn (3 packets). So each node sees one or two queries a second, below
-  the 5 per second at which libtorrent blocks an IP. A full walk runs every
-  5 s in case the set moved. The burned marker reuses the cached tokens
-  too.
+  the host can't connect before it sees the joiner's record. After one full
+  lookup (~100 packets, 3–5 s on the real DHT) the client remembers the k
+  closest nodes and their write tokens, and later `Get`s ask 3 of those at a
+  time, a different 3 each time (3 packets). So each node sees one or two
+  queries a second, below the 5 per second at which libtorrent blocks an IP.
+  A full walk runs every 5 s in case the set moved. The burned marker reuses
+  the cached tokens too.
 * **Bounded lookups.** Many public nodes never answer: about two thirds of
   those a lookup contacts, measured on the public DHT. Lookups run 8
   queries in parallel with a 1 s timeout and a total budget of 8 s. A query
   still unanswered after 400 ms gives up its slot (and its place among the
   closest nodes) to the next one, but its answer still counts if it comes
-  later. Holding a slot for every silent node made a full lookup take
-  6–8 s. Now it takes 3–5 s.
+  while the lookup runs. Holding a slot for every silent node made a full
+  lookup take 6–8 s. Now it takes 3–5 s. Until some node has answered,
+  the lookup does wait for slow queries: on a path with an RTT above
+  400 ms, as to a private node far away, every query is slow.
 * **`Put` stores early.** After 1.5 s, the lookup is already near the
   target and spends the rest confirming the k closest. A `Put` stores on
   the closest nodes found by then, and stores again on the confirmed set at
@@ -96,14 +103,15 @@ has no dependencies, and does two things generic libraries don't:
   instead of waiting for the whole publish.
 * **`Get` returns the first valid item.** It doesn't wait for every close
   node to answer, which would mean waiting out those timeouts. The first
-  copy shows up within ~1 s, while the full lookup takes 6–8 s. The copy may
+  copy shows up within ~1 s, while the full lookup takes 3–5 s. The copy may
   be stale, and the only update that matters is the burned marker. The host
   enforces burning itself, by answering probes with `burned`, so a joiner
   holding a stale record still gets "ticket already used".
 * **`Prepare` before `Put`.** Finding where an item goes is the slow part of
   a `Put` and doesn't need the value. The joiner starts it for its own slot
-  at launch, alongside the host lookup and STUN. `Prepare` returns as soon
-  as early nodes are known (≤1.5 s), so publishing takes one round trip.
+  at launch, alongside the host lookup and STUN. `Prepare` returns after
+  1.5 s with the closest nodes found by then (sooner if the lookup ends),
+  so publishing takes one round trip.
   The lookup goes on in the background and stores the item again on the
   confirmed closest nodes. Measured on the public DHT, a host that needs
   the joiner's record learns it ~2 s after the joiner starts, instead of
@@ -131,9 +139,10 @@ are already at least as aggressive. Ideas considered and left out:
 * **Remembering good nodes between runs.** Torrent clients keep a routing
   table on disk, so each lookup starts near its target. Every portal run
   starts from the bootstrap servers. A cache would save maybe 0.1–0.3 s of
-  a ~1 s lookup. Its real value is resilience: portal can't reach the DHT
-  if all bootstrap servers are down or blocked. Worth adding if that ever
-  happens, at the cost of a state file in the user's cache directory.
+  the ~1 s it takes to find a copy. Its real value is resilience: portal
+  can't reach the DHT if all bootstrap servers are down or blocked. Worth
+  adding if that ever happens, at the cost of a state file in the user's
+  cache directory.
 * **A longer full timeout.** libtorrent waits 15 s and we wait 1 s. Slow
   queries no longer hold a slot, so waiting longer would cost nothing, but
   no benefit has been measured.
@@ -146,9 +155,9 @@ are already at least as aggressive. Ideas considered and left out:
 `dht.Node` is a minimal storing node. It exists for the e2e tests and for
 private deployments (`--dht`), not to join the public DHT.
 
-Lookups refuse loopback contacts unless the lookup itself runs on loopback:
-otherwise a malicious node could make us send packets to our own local
-services.
+Lookups drop loopback contacts unless the node that sent them is itself on
+loopback (tests): otherwise a malicious node could make us send packets to
+our own local services.
 
 ## NAT discovery
 
@@ -168,11 +177,11 @@ are rare, and probing handles every filtering type anyway.
 
 Without an IPv4 route, `Discover` asks DNS for `ipv4only.arpa` (RFC 7050).
 If DNS64 synthesizes an AAAA record for it, the network has NAT64 and the
-record reveals its /96 prefix. STUN servers and every IPv4 candidate of
-the peer (spray included) are then addressed as prefix+IPv4 (RFC 6052).
-The mapped address STUN reports is the NAT64's public IPv4 one, which the
-peer reaches like any NAT's. Phones usually translate on their own (464XLAT),
-so this matters most for laptops on IPv6-only Wi-Fi.
+record reveals its /96 prefix. STUN servers and every IPv4 candidate of the
+peer (spray included) are then addressed as prefix+IPv4 (RFC 6052). The
+mapped address STUN reports is the NAT64's public IPv4 one, which the peer
+reaches like any NAT's. Phones usually translate on their own (464XLAT), so
+this matters most for laptops on IPv6-only Wi-Fi.
 
 ## Port forwarding by the router
 
@@ -185,10 +194,11 @@ the one pair hole punching alone can't solve work: symmetric ↔ symmetric.
   the default gateway; PCP goes first, and a NAT-PMP-only router answers
   "unsupported version", which switches to NAT-PMP. In parallel, SSDP
   searches for a UPnP Internet Gateway Device; UPnP is used only if neither
-  of the others answered, so there is never more than one mapping. A
-  router without any of them costs about a second (an ICMP "port
-  unreachable" ends PCP at once), and nothing waits for it but publishing
-  our record, which also waits for the DHT.
+  of the others made a mapping, so there is never more than one. A router
+  without any of them costs about a second (an ICMP "port unreachable"
+  ends PCP at once). Only two things wait for the answer: publishing our
+  record, which also waits for the DHT, and a symmetric joiner deciding
+  whether a path is possible at all.
 * **The gateway** comes from the routing table (`/proc/net/route`, or the
   routing socket on the BSDs and macOS). Where it can't be read (Windows,
   Android), the `.1` of each private /24 we are on is tried.
@@ -204,11 +214,14 @@ the one pair hole punching alone can't solve work: symmetric ↔ symmetric.
   the session removes it (waiting at most 1 s).
 * **The record** carries the forwarded address in a field of its own, so
   the peer knows the pair is feasible, and in the candidate list.
-* **No spray with a forward.** If either side has a forwarded port, the
-  port spray and the birthday attack are skipped. Our spray probe to the exact port the
-  peer's NAT opened towards our forwarded port would create a regular
-  outbound flow on our NAT first, and the peer's inbound packet to the
-  forward would then clash with it in conntrack and be dropped.
+* **No spray with a forward.** If either side knows of a forwarded port,
+  the port spray and the birthday attack are skipped. Our spray probe to
+  the exact port the peer's NAT opened towards our forwarded port would
+  create a regular outbound flow on our NAT first, and the peer's inbound
+  packet to the forward would then clash with it in conntrack and be
+  dropped. A joiner behind a cone NAT doesn't wait for its router's answer
+  before probing, so it decides as if it had no forward; the host sees the
+  forward in its record and doesn't spray.
 
 `--no-portmap` (or `PORTAL_NO_PORTMAP=1`) turns this off. The e2e suite
 runs miniupnpd on the NAT routers (`run.sh portmap`), over PCP and over
@@ -289,9 +302,9 @@ candidate can work without a relay. `punch.Feasible` rejects that
 immediately, on both sides (the joiner still publishes its record before
 giving up, so the host learns why).
 
-Every other pair is tried. Sequential symmetric ↔ random symmetric isn't
-helped by the birthday attack: neither side has the one stable address
-the other's pings need to aim at.
+That includes sequential ↔ random symmetric: the birthday attack needs one
+side with a stable address for the other's pings to aim at. Every other
+pair is tried.
 
 ## One attempt per ticket
 
@@ -306,7 +319,9 @@ authenticates. The host then:
 
 so a legitimate joiner arriving late reports "ticket already used" instead
 of timing out. Strangers can't burn a ticket, because they can't get
-validated.
+validated. If the admitted handshake never completes (the peer gave up, or
+the path drops large packets), nobody else can connect, so the host fails
+after 30 s instead of waiting for the ticket to expire.
 
 ## QUIC and authentication
 
@@ -333,8 +348,9 @@ Path MTU discovery raises the size from there.
 
 * **Control stream** (opened by the joiner, used for auth first): framed
   messages `type(1) len(2) payload`.
-* **Pipe**: striped over unidirectional streams (see Lanes). Copies use 256 KiB pooled buffers; `ReadFrom`/`WriteTo` are hidden so `io.Copy`
-  doesn't fall back to its 32 KiB path.
+* **Pipe**: striped over unidirectional streams (see Lanes). Copies use 256
+  KiB pooled buffers; `ReadFrom`/`WriteTo` are hidden so `io.Copy` doesn't
+  fall back to its 32 KiB path.
 * **Shutting down cleanly** is subtle: `CONNECTION_CLOSE` discards
   unacknowledged data. So a side closes the connection only when (1) it
   finished sending (FIN), (2) it read the peer's FIN, and (3) the peer sent
@@ -347,6 +363,10 @@ Path MTU discovery raises the size from there.
   any end of the connection as success.
 * **`| head`**: if stdout breaks, that side closes with "output closed" and
   exits 0, and the producer side fails, as in a local pipeline.
+* **Input errors**: if reading the input fails (other than its end), the
+  sender resets its stripes instead of sending end frames, closes the
+  connection, and both sides fail: the receiver must not take what it got
+  for the whole stream.
 * **TCP forwards**: one stream per connection, header `type ‖ len ‖
   target`. Half-closes map to FIN, errors map to stream resets and TCP RST.
   The peer checks the target against its `-x` list.
@@ -354,22 +374,24 @@ Path MTU discovery raises the size from there.
   payload`. The flow's target is announced once on the control stream;
   datagrams that overtake the announcement are queued (up to 16). Flow ids
   are odd for the host and even for the joiner, so neither side needs to
-  coordinate. Flows expire after 2 minutes idle.
+  coordinate. Flows expire after 2 minutes idle. Each side expires them on
+  its own clock, so the side that reaches the target tells the other
+  (`ctlUDPClosed`), whose next datagram then announces the flow again.
 
   A QUIC datagram must fit in one packet: ~1.2 KB until DPLPMTUD raises it
-  to ~1.4 KB. That takes ~30 ms on a short path but seconds at 200 ms RTT
-  or with loss, and never happens on a path with a smaller MTU (VPNs,
-  NAT64). A larger datagram (SRT and MPEG-TS use 1316 bytes; DNS and games
-  can go to several KB) is split into fragments: `uvarint(flow id << 1 | 1)
-  ‖ message (2 bytes) ‖ index ‖ count ‖ part`, sized to what QUIC accepts
-  right then. The receiver delivers it once every part is in, and keeps at
-  most 64 incomplete ones, 2 s each: a lost part loses the datagram, as
-  with IP fragmentation. Message numbers wrap every 65536 fragmented
-  datagrams, under 2 s above ~350 Mbit/s, so the receiver extends them to
-  64 bits, taking each as the one closest to the highest seen; a part left
-  from the previous round is never joined with a new datagram's. Raising QUIC's initial packet size instead would
-  break the handshake on such paths, since QUIC pads its handshake packets
-  to that size.
+  to ~1.4 KB. That takes ~30 ms on a short path but seconds at 200 ms RTT or
+  with loss, and never happens on a path with a smaller MTU (VPNs, NAT64). A
+  larger datagram (SRT and MPEG-TS use 1316 bytes; DNS and games can go to
+  several KB) is split into fragments: `uvarint(flow id << 1 | 1) ‖ message
+  (2 bytes) ‖ index ‖ count ‖ part`, sized to what QUIC accepts right then.
+  The receiver delivers it once every part is in, and keeps at most 64
+  incomplete ones, 2 s each: a lost part loses the datagram, as with IP
+  fragmentation. Message numbers wrap every 65536 fragmented datagrams,
+  under 2 s above ~350 Mbit/s, so the receiver extends them to 64 bits,
+  taking each as the one closest to the highest seen; a part left from the
+  previous round is never joined with a new datagram's. Raising QUIC's
+  initial packet size instead would break the handshake on such paths, since
+  QUIC pads its handshake packets to that size.
 
 ## Lanes: parallel connections
 
@@ -391,33 +413,33 @@ is the same 5-tuple, and QUIC tells them apart by connection ID.
   smaller count wins, so either side can limit or refuse lanes. The MAC
   covers the byte.
 * **Authentication**: each lane proves it belongs to this session with
-  `HMAC(laneKey, "LANE" ‖ role ‖ lane exporter)`, where `laneKey =
+  `HMAC(laneKey, "LANE" ‖ role ‖ 0 ‖ lane exporter)`, where `laneKey =
   HMAC(auth key, "portal/v1/lanes" ‖ main exporter)`. Knowing the ticket
   isn't enough; a lane must also be tied to the live session.
 * **Admission**: the ticket is already burned, so the host admits further
   connections only from the main connection's address, only after that
   connection authenticated (`GetConfigForClient` waits for that), and no
   more than were agreed. A lane that fails authentication is closed and
-  changes nothing else.
+  only uses up its slot.
 * **Pipe striping**: the pipe is a set of unidirectional streams, one per
   connection and direction, carrying frames `seq(8) len(4) data` of up to
   128 KiB. Each side opens its own streams, so the host sends as soon as it
   has authenticated the joiner instead of waiting a round trip for the
-  joiner's stream. Data starts on the main connection's stream right away; each
-  lane adds its stream once it's up, so lanes don't delay the first byte.
-  At the end of input every stream gets an end frame (`seq` = number of
-  chunks, `len` 0), so the receiver never needs to know how many streams
+  joiner's stream. Data starts on the main connection's stream right away;
+  each lane adds its stream once it's up, so lanes don't delay the first
+  byte. At the end of input every stream gets an end frame (`seq` = number
+  of chunks, `len` 0), so the receiver never needs to know how many streams
   there will be. Each sender takes the next chunk from shared input, so a
-  faster lane takes more. The receiver reorders by `seq`, with a window of 256 chunks. A
-  lane blocks while its chunk is beyond the window. That can't deadlock:
-  each lane delivers its own chunks in order, so the chunk that's missing
-  sits at the head of some lane, and that lane isn't blocked.
+  faster lane takes more. The receiver reorders by `seq`, with a window of
+  256 chunks. A lane blocks while its chunk is beyond the window. That can't
+  deadlock: each lane delivers its own chunks in order, so the chunk that's
+  missing sits at the head of some lane, and that lane isn't blocked.
 * **Forwarded TCP** connections are spread round robin over the lanes (one
   stream each, so there's no reordering). UDP datagrams and the control
   stream stay on the main connection.
 * **Failure**: if a lane dies mid-transfer, data on it is lost, so the
-  transfer aborts ("one of the parallel connections failed") instead of
-  hanging.
+  transfer aborts instead of hanging. The side that noticed reports what
+  broke; the other, "one of the parallel connections failed".
 
 Trade-off: on a shared bottleneck, eight Reno lanes take about as much as
 two CUBIC TCP flows, comparable to multi-stream transfer tools. The default
@@ -440,8 +462,13 @@ scenario disables offloads and GSO on both ends.
   then blocks them.
 * **Ctrl+C flushes**: the input reader switches to "drain" mode: it keeps
   reading while data is buffered and reports EOF after 50 ms of silence. A
-  pipe on stdin is switched to non-blocking for the same reason. A second
-  Ctrl+C kills the process.
+  pipe on stdin is switched to non-blocking for the same reason, and back to
+  blocking at exit, since it may be shared with the next program. A second
+  Ctrl+C exits at once (130), still removing the FIFO. At the `--confirm`
+  prompt, Ctrl+C aborts (exit 130) rather than counting as an answer.
+* **`-L` ports are bound before connecting**, so a port that is taken
+  fails before the ticket is used, and a forward is ready as soon as
+  "Peer connected" is printed.
 * **Platforms:** only terminal detection, the `--confirm` prompt, FIFOs and
   non-blocking stdin are OS-specific (`internal/cli/io_*.go`). Unix systems
   share one file, and only the termios ioctl differs (`TCGETS` vs
@@ -456,15 +483,16 @@ scenario disables offloads and GSO on both ends.
   turns finished ones into `✓` lines. It shows what helps someone act: our
   public address and NAT type (with a warning when it limits who can
   connect), what we're waiting for with a countdown or a clock, the peer's
-  NAT and address, and the transfer totals and rate. STUN servers, DHT
-  nodes and probe counts stay behind `-v`, which turns the spinner off so
-  it doesn't fight the log lines. Received data may reach the same terminal,
-  directly or through a pipe (`portal T | cat`), and portal can't tell
-  whether the program behind a pipe prints. So the live line is removed
-  just before the first received byte is written there, as it is at the
-  end when the summary replaces it.
-  Off a terminal, only finished steps are printed, as plain lines, and the
-  ticket always has its own line so scripts can grep it.
+  NAT and address, and the transfer totals and rate. STUN servers, DHT nodes
+  and probe counts stay behind `-v`, which turns the spinner off so it
+  doesn't fight the log lines, and a background job (`portal &`) doesn't
+  draw it over the shell's prompt. Received data may reach the same
+  terminal, directly or through a pipe (`portal T | cat`), and portal can't
+  tell whether the program behind a pipe prints. So the live line is removed
+  just before the first received byte is written there, as it is at the end
+  when the summary replaces it. Off a terminal, only finished steps are
+  printed, as plain lines, and the ticket always has its own line so scripts
+  can grep it.
 * Exit codes: 0 ok, 1 error, 2 usage, 3 ticket (invalid, expired, unknown,
   used), 4 no direct path or UDP blocked, 5 authentication or confirmation,
   130 interrupted.
@@ -481,10 +509,10 @@ scenario disables offloads and GSO on both ends.
   same dev container.
 * **Unit tests** cover the parts that are easy to get subtly wrong: bencode
   edge cases, STUN XOR addressing, record encryption and slot binding, NAT
-  classification and port prediction, the traversal strategy for every
-  pair of NATs, the birthday attack over loopback, probe authentication (a
-  stranger gets no answer), and DHT put/get across nodes including stale sequence numbers
-  and forged items.
+  classification and port prediction, the traversal strategy for every pair
+  of NATs, the birthday attack over loopback, probe authentication (a
+  stranger gets no answer), and DHT put/get across nodes including stale
+  sequence numbers, forged items and a node that answers slowly.
 * **Fuzzing** (`make fuzz [FUZZTIME=1m]`) feeds arbitrary bytes to
   everything that parses input from the network or the user: bencode, DHT
   queries and node lists, STUN, tickets, rendezvous records, UPnP replies,
@@ -497,8 +525,8 @@ scenario disables offloads and GSO on both ends.
   wrap-around, where every datagram delivered must be one that was sent.
 * **Integration tests** (`internal/tunnel`) run both sides in-process over
   loopback with real STUN, real QUIC and an in-memory store: data integrity
-  both ways, confirmation (accept, reject, no terminal), TCP and UDP
-  forwarding, and refusal of unexposed targets.
+  both ways, a failing input, confirmation (accept, reject, no terminal),
+  TCP and UDP forwarding, and refusal of unexposed targets.
 * **`BenchmarkThroughput`** measures the pipe without network limits.
 * **E2E** (`make e2e`) runs real binaries in Docker. Each NAT router is an
   nftables ruleset (`test/e2e/nat.sh`):
@@ -515,13 +543,14 @@ scenario disables offloads and GSO on both ends.
   The suite runs the full ordered 5×5 matrix (roles matter for prediction
   and for which side of the birthday attack each one plays), open↔open,
   open↔symmetric, two peers on one LAN, blocked UDP, TCP forwarding, a
-  live-video-like UDP stream (1316-byte datagrams, fragmented at first:
-  none may be lost), reuse of a burned ticket, and routers that forward ports on
-  request. `make perf` puts portal next
-  to plain TCP (kernel CUBIC, default buffers, no encryption) on the same
-  paths, with netem latency and loss on the NAT router, so results are read
-  as a ratio on whatever machine runs them.
-* **Real-world profiles** (`SCENARIOS="fiber cable wifi far"
-  test/bench/run.sh`) put every tool behind a bottleneck with its own
-  queue, in-order jitter and rare bursty loss; `make report` draws them.
+  live-video-like UDP stream (1316-byte datagrams, fragmented at first: none
+  may be lost), reuse of a burned ticket, and routers that forward ports on
+  request. `make perf` puts portal next to plain TCP (kernel CUBIC, default
+  buffers, no encryption) on the same paths, with netem latency and loss on
+  the NAT router, so results are read as a ratio on whatever machine runs
+  them.
+* **Benchmarks** (`make compare`, `test/bench`) put portal next to similar
+  tools on fixed paths, every NAT pair, and real-world profiles: a
+  bottleneck with its own queue, in-order jitter and rare bursty loss.
+  `make report` draws them. See [BENCHMARK.md](BENCHMARK.md).
 * `go test -tags realdht ./internal/dht` exercises the public DHT.

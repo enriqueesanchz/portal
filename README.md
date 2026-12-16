@@ -74,6 +74,7 @@ portal [flags] TICKET     connect to the peer that printed TICKET
 | `--lanes N` | parallel connections, 1–16 (default 8, env `PORTAL_LANES`) |
 | `-q, --quiet` | print only the ticket and errors |
 | `-v, --verbose` | log protocol details |
+| `--version` | print the version |
 
 `--lanes` helps a lot on lossy links. The lower of the two sides' values is
 used, so either side can turn it off with `--lanes 1`. See
@@ -116,12 +117,13 @@ Failures say why and exit with a distinct code:
 - On stdin EOF, `portal` tells the peer it's done sending, keeps writing what
   the peer sends, and exits once both directions are done.
 - `portal` never reads from a terminal: data is sent only from a pipe, a
-  FIFO or a forwarded port.
+  FIFO or a forwarded port. (On Windows, which has no `--fifo`, you type
+  it instead.)
 
 ### FIFO mode
 If both stdin and stdout are terminals and no `-x`/`-L` is given (or with
-`--fifo [PATH]`), `portal` creates a FIFO and prints its path. Anything
-written to it is sent.
+`--fifo` or `--fifo=PATH`), `portal` creates a FIFO and prints its path.
+Anything written to it is sent.
 
 ```
 A$ portal &
@@ -132,9 +134,10 @@ A$ echo 'Hello, World!' >> /run/user/1000/portal/7f3a.fifo
 ```
 
 - Only your user can write to it (`0600`, in a `0700` directory).
-- It stays open between writers until Ctrl+C or `kill %1`, which flush,
-  close the tunnel and delete the FIFO.
-- Before the peer connects, writes are buffered up to ~64 KB, then block.
+- It stays open between writers until `kill %1` (or Ctrl+C in the
+  foreground), which flushes, closes the tunnel and deletes the FIFO.
+- Before the peer connects, writes fill the pipe buffer (64 KiB on Linux),
+  then block.
 
 ### Forwarding ports
 The peer can only reach what you expose.
@@ -151,9 +154,11 @@ B$ ssh -p 2222 localhost
   `127.0.0.1:LPORT` and forwards to the peer's `TARGET` (`PORT` or
   `HOST:PORT`). TCP is the default.
 - UDP stays UDP: unordered, never retransmitted. Datagrams of any size get
-  through: those larger than the path allows yet are split and put back
-  together, so SRT and MPEG-TS (1316 bytes) work from the first packet. See
-  BENCHMARK.md for live streams.
+  through: those larger than the path takes at the moment are split and
+  put back together, so SRT and MPEG-TS (1316 bytes) work from the first
+  packet. See [BENCHMARK.md](BENCHMARK.md) for live streams.
+- `-L` ports are opened before connecting: one that is taken fails before
+  the ticket is used.
 
 ### Debugging
 QUIC always encrypts. `--keylog FILE` writes the TLS secrets in the standard
@@ -239,9 +244,11 @@ make test     # unit and integration tests
 make lint     # golangci-lint, shellcheck, go mod tidy
 make check    # lint and test: what CI runs besides e2e
 make bench    # in-process throughput benchmark
+make fuzz     # every fuzz target in turn (FUZZTIME=30s each)
 make e2e      # real binaries across emulated NATs (docker compose)
 make perf     # portal vs plain TCP, with emulated latency and loss
 make compare  # portal vs similar tools (see BENCHMARK.md)
+make report   # draw the benchmark results as an HTML page
 ```
 
 Git hooks run with [prek](https://github.com/j178/prek): `prek install
