@@ -225,7 +225,7 @@ tcp_send() {
 	sh_in "$j" "nc -d $(addr "$h") 9000 | $MEASURE"
 }
 
-addr() { sh_in "$1" "ip -o -4 addr | awk '/203\.0\.113/ {sub(/\/.*/, \"\", \$4); print \$4}'"; }
+addr() { sh_in "$1" "ip -o -4 addr | awk '\$2 != \"lo\" && \$4 !~ /^10\\./ {sub(/\/.*/, \"\", \$4); print \$4}'"; }
 
 rate() { awk -v n="$1" -v ms="$2" 'BEGIN { printf "%8.1f MB/s", n / (ms / 1000) / 1e6 }'; }
 
