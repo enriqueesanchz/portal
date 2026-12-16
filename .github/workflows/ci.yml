@@ -58,3 +58,27 @@ jobs:
       - name: logs on failure
         if: failure()
         run: docker compose -f test/e2e/compose.yaml logs --tail 200
+
+  bench:
+    # portal next to the other tools (test/bench), once per cell. Shared
+    # runners make the numbers noisy: this checks that every tool still
+    # runs, and keeps the results as an artifact.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: bench
+        run: make compare report
+      - name: portal ran everywhere, and went direct unless both NATs are symmetric
+        run: |
+          cd test/bench/out
+          if grep -P '^(transfer|connect|stream)\t[^\t]+\tportal(-udp)?\t[^\t]+\t(fail|>.*)$' results.tsv ||
+            grep -P '^nat\t(?!symmetric[^:]*:symmetric)[^\t]+\tportal\tpath\t(?!direct$)' results.tsv; then
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: test/bench/out/

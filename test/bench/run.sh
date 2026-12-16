@@ -3,7 +3,8 @@
 #   run.sh [SECTION...]   transfer, connect, stream, nat (default: all)
 # transfer, connect and stream run on every real-world profile in
 # PROFILES; nat runs on the NAT pairs in NAT_PAIRS.
-# Environment: REPS (default 3) runs per measurement, median reported;
+# Environment: REPS (default 1; 3 for published numbers) runs per
+# measurement, median reported;
 # PROFILES and TOOLS to pick profiles and tools; FILE_MB, the transfer
 # size; STREAM_S and STREAM_SIZE, the stream's length in seconds and packet
 # size; NAT_MB, what the nat section moves; TIMEOUT (s) per run;
@@ -17,7 +18,7 @@ export LC_ALL=C
 cd "$(dirname "$0")" || exit 1
 mkdir -p out
 
-REPS=${REPS:-3}
+REPS=${REPS:-1}
 TOOLS=${TOOLS:-}
 PROFILES=${PROFILES:-"fiber cable wifi far"}
 FILE_MB=${FILE_MB:-32}
