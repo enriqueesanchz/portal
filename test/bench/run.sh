@@ -361,10 +361,11 @@ forward() {
 
 # --- stream: a live-video-like stream through each tunnel --------------------
 # portal-stream sends 8 Mbit/s of STREAM_SIZE-byte packets (default 1316,
-# SRT's and MPEG-TS's size) from A to a receiver on B for STREAM_S seconds. B runs the receiver
-# behind the exposed port, A sends into its forward. Over UDP (udp: no
-# tunnel; portal-udp: portal -u) a lost packet stays lost; over TCP (tcp:
-# no tunnel; portal, tailcat, dumbpipe) it is resent, which shows as delay.
+# SRT's and MPEG-TS's size) from A to a receiver on B for STREAM_S
+# seconds. B runs the receiver behind the exposed port, A sends into its
+# forward. Over UDP (udp: no tunnel; portal-udp: portal -x udp: / -L udp:)
+# a lost packet stays lost; over TCP (tcp: no tunnel; portal, tailcat,
+# dumbpipe) it is resent, which shows as delay.
 # Records the loss after a 3 s warm-up, in % (for TCP: what didn't arrive
 # within 10 s of the end), and the one-way delay (the containers share a
 # clock).

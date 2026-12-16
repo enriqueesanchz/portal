@@ -43,4 +43,8 @@ wormhole)
 headscale)
 	exec sleep infinity # see bench run.sh: configured on demand
 	;;
+*)
+	echo "relays.sh: unknown role $1" >&2
+	exit 2
+	;;
 esac

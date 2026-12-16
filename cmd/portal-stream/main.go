@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -77,6 +78,9 @@ func send(addr string, tcp bool, rate float64, size int, dur time.Duration) erro
 	}
 	defer c.Close()
 	interval := time.Duration(float64(size*8) / rate * float64(time.Second))
+	if interval <= 0 || interval > math.MaxUint32 { // it travels as 32-bit nanoseconds
+		return fmt.Errorf("-rate %g with -size %d: one packet every %v, want 1ns to 4.29s", rate, size, interval)
+	}
 	total := uint64(dur / interval)
 	b := make([]byte, size)
 	binary.BigEndian.PutUint32(b[16:], uint32(interval))

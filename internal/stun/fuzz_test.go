@@ -5,8 +5,7 @@ import (
 	"testing"
 )
 
-// FuzzParseResponse: arbitrary packets never panic, and a valid response
-// parses back to the address it carries.
+// FuzzParseResponse: arbitrary packets never panic.
 func FuzzParseResponse(f *testing.F) {
 	id, _ := Request()
 	f.Add(Response(id, netip.MustParseAddrPort("203.0.113.9:40000")))

@@ -11,7 +11,10 @@ for i in range(n + 10):
     s.sendall(msg)
     got = 0
     while got < len(msg):
-        got += len(s.recv(len(msg) - got))
+        b = s.recv(len(msg) - got)
+        if not b:
+            sys.exit("rr.py: connection closed")
+        got += len(b)
     if i >= 10:  # the first few warm up the path
         times.append((time.perf_counter() - t) * 1000)
 times.sort()
