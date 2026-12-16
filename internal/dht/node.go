@@ -31,7 +31,12 @@ type storedItem struct {
 	seq       int64
 }
 
-const maxPeers = 64
+const (
+	maxPeers = 64
+	// maxItems bounds what a node stores: anyone can make keys, so a
+	// node reachable from the internet could otherwise be filled up.
+	maxItems = 4096
+)
 
 // NewNode serves the DHT protocol on conn until Close.
 func NewNode(conn *net.UDPConn) *Node {
@@ -103,8 +108,12 @@ func (n *Node) put(from netip.AddrPort, a bencode.Dict) error {
 		return &remoteError{206, "invalid signature"}
 	}
 	target := targetOf(ed25519.PublicKey(k))
-	if old, ok := n.items[target]; ok && seq < old.seq {
+	old, ok := n.items[target]
+	switch {
+	case ok && seq < old.seq:
 		return &remoteError{302, "sequence number less than current"}
+	case !ok && len(n.items) >= maxItems:
+		return &remoteError{202, "storage full"}
 	}
 	n.items[target] = storedItem{k: k, v: v, sig: sig, seq: seq}
 	return nil
@@ -120,11 +129,6 @@ func (n *Node) learn(c contact) {
 
 func (n *Node) closestNodes(target nodeID) string {
 	cs := slices.Clone(n.peers)
-	slices.SortFunc(cs, func(a, b contact) int {
-		if closer(target, a, b) {
-			return -1
-		}
-		return 1
-	})
+	slices.SortFunc(cs, func(a, b contact) int { return cmpDistance(target, a, b) })
 	return compactNodes(cs[:min(k, len(cs))])
 }

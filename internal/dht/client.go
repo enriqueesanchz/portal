@@ -60,9 +60,9 @@ type Client struct {
 
 	mu      sync.Mutex
 	closest map[nodeID][]answer  // last full lookup's answer, per target
-	walked  map[nodeID]time.Time // when, for Get
-	gets    map[nodeID]int
-	items   map[nodeID]*putItem // last item Put, per target
+	walked  map[nodeID]time.Time // last full lookup by Get, per target
+	gets    map[nodeID]int       // Gets so far, per target: rotates the polled nodes
+	items   map[nodeID]*putItem  // last item Put, per target
 }
 
 // NewClient opens a UDP socket for DHT traffic. It is separate from the
@@ -104,14 +104,19 @@ func (c *Client) Put(ctx context.Context, priv ed25519.PrivateKey, value []byte,
 	cached := c.closest[target]
 	c.items[target] = it
 	c.mu.Unlock()
-	if len(cached) > 0 && c.storeItem(ctx, it, cached) > 0 {
-		return nil
+	if len(cached) > 0 {
+		if c.storeItem(ctx, it, cached) > 0 {
+			return nil
+		}
+		// Their write tokens may have expired: the lookup below brings
+		// fresh ones, so let it ask the same nodes again.
+		it.forget()
 	}
 	// A getter walks towards the same target, so a copy on the closest
 	// nodes found after earlyStore is usually found long before the lookup
 	// has confirmed the k closest. Those get a copy at the end anyway.
 	var early sync.WaitGroup
-	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{
+	nodes, _, err := c.lookup(ctx, target, pub, c.seeds(ctx, target, true), lookupOpts{
 		early: func(nodes []answer) { early.Go(func() { c.storeItem(ctx, it, nodes) }) },
 	})
 	if err == nil {
@@ -138,6 +143,13 @@ type putItem struct {
 	mu     sync.Mutex
 	on     map[netip.AddrPort]bool
 	stored int
+}
+
+// forget clears the nodes it has been sent to, so they are asked again.
+func (it *putItem) forget() {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.on = map[netip.AddrPort]bool{}
 }
 
 func (it *putItem) count() (stored, asked int) {
@@ -200,7 +212,7 @@ func (c *Client) Prepare(ctx context.Context, pub ed25519.PublicKey) error {
 		}
 	}
 	go func() {
-		nodes, _, err := c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{
+		nodes, _, err := c.lookup(ctx, target, pub, c.seeds(ctx, target, true), lookupOpts{
 			early: func(nodes []answer) {
 				if len(nodes) > 0 {
 					c.remember(target, nodes)
@@ -245,9 +257,9 @@ func (c *Client) Get(ctx context.Context, pub ed25519.PublicKey) (value []byte, 
 	}
 	c.mu.Unlock()
 
-	nodes, item, err := c.lookup(ctx, target, pub, c.seeds(target, full), lookupOpts{firstItem: true})
+	nodes, item, err := c.lookup(ctx, target, pub, c.seeds(ctx, target, full), lookupOpts{firstItem: true})
 	if err != nil && !full {
-		nodes, item, err = c.lookup(ctx, target, pub, c.seeds(target, true), lookupOpts{firstItem: true})
+		nodes, item, err = c.lookup(ctx, target, pub, c.seeds(ctx, target, true), lookupOpts{firstItem: true})
 	}
 	if err != nil {
 		return nil, 0, false, err
@@ -269,7 +281,7 @@ func (c *Client) remember(target nodeID, nodes []answer) {
 
 // seeds returns where a lookup starts: the bootstrap nodes for a full walk,
 // otherwise the cached closest nodes (with expansion disabled).
-func (c *Client) seeds(target nodeID, full bool) lookupSeeds {
+func (c *Client) seeds(ctx context.Context, target nodeID, full bool) lookupSeeds {
 	if !full {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -286,7 +298,7 @@ func (c *Client) seeds(target nodeID, full bool) lookupSeeds {
 		if err != nil {
 			continue
 		}
-		ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip4", host)
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 		if err != nil {
 			continue
 		}
@@ -350,13 +362,7 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 			}
 		}
 		slices.SortStableFunc(entries, func(a, b *lookupEntry) int {
-			if closer(target, a.contact, b.contact) {
-				return -1
-			}
-			if closer(target, b.contact, a.contact) {
-				return 1
-			}
-			return 0
+			return cmpDistance(target, a.contact, b.contact)
 		})
 	}
 	add(seeds.contacts)
@@ -364,7 +370,9 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 	replies := make(chan reply)
 	slow := make(chan *lookupEntry)
 	var best *item
-	inflight := 0 // queries holding a slot: in flight and not slow
+	inflight := 0  // queries holding a slot: in flight and not slow
+	pending := 0   // queries in flight, slow ones included
+	heard := false // some node has answered
 	for {
 		// Query the k closest non-failed entries we haven't asked yet.
 		live := 0
@@ -381,6 +389,7 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 			}
 			e.state = 1
 			inflight++
+			pending++
 			go func() {
 				qctx, qcancel := context.WithTimeout(budget, queryTimeout)
 				defer qcancel()
@@ -398,9 +407,12 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 				}
 			}()
 		}
-		// Slow queries don't hold the lookup open: a node that is merely slow
-		// still counts if it answers while others are in flight.
-		if inflight == 0 || budget.Err() != nil || opts.firstItem && best != nil {
+		// Slow queries don't hold the lookup open once others have
+		// answered, but still count if they answer meanwhile. Until some
+		// node answers, they do: on a path with an RTT above slowAfter
+		// every query is slow.
+		waiting := inflight > 0 || !heard && pending > 0
+		if !waiting || budget.Err() != nil || opts.firstItem && best != nil {
 			break
 		}
 		select {
@@ -412,6 +424,7 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 		case <-earlyTimer:
 			opts.early(answered(entries))
 		case r := <-replies:
+			pending--
 			if !r.e.slow {
 				inflight--
 			}
@@ -420,6 +433,7 @@ func (c *Client) lookup(ctx context.Context, target nodeID, pub ed25519.PublicKe
 				continue
 			}
 			r.e.state = 2
+			heard = true
 			r.e.token, _ = r.resp["token"].(string)
 			if id, ok := r.resp["id"].(string); ok && len(id) == 20 {
 				r.e.id, r.e.known = nodeID([]byte(id)), true

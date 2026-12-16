@@ -41,6 +41,17 @@ func closer(target nodeID, a, b contact) bool {
 	return false
 }
 
+// cmpDistance orders contacts by closeness to target, for sorting.
+func cmpDistance(target nodeID, a, b contact) int {
+	switch {
+	case closer(target, a, b):
+		return -1
+	case closer(target, b, a):
+		return 1
+	}
+	return 0
+}
+
 const compactLen = 26 // 20-byte ID + IPv4 + port
 
 // parseNodes decodes compact node info. Loopback addresses are dropped
