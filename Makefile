@@ -55,4 +55,6 @@ compare: compare-tools
 	test/bench/run.sh
 down:
 	docker compose -f test/e2e/compose.yaml down -v --remove-orphans
+	for p in $$(for c in "ps -a" "network ls"; do docker $$c --filter name=portal-e2e- \
+		--format '{{.Label "com.docker.compose.project"}}'; done | sort -u); do docker compose -p $$p down -t 1; done
 	docker compose -f test/bench/compose.yaml down -v --remove-orphans

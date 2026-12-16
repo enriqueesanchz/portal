@@ -3,13 +3,16 @@
 #   run.sh [SECTION...]  matrix (all NAT pairs), networks (open, LAN,
 #                        blocked UDP), features (forwarding, ticket reuse),
 #                        portmap (routers that forward ports on request)
+# The matrix runs a row per job; JOBS (default 4) jobs run side by side,
+# each in its own compose project with its own networks. Each job's output
+# also stays in out/N.log.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")" || exit 1
 
 TYPES=(full-cone restricted-cone port-restricted symmetric symmetric-random)
 PORTAL="portal --punch-timeout=10s"
-failures=0
+JOBS=${JOBS:-4}
 
 dc() { docker compose "$@"; }
 sh_in() { dc exec -T "$1" sh -c "$2"; }
@@ -47,7 +50,6 @@ report() { # report NAME WANT GOT DETAIL
 		printf '  ok    %-44s %s\n' "$1" "$4"
 	else
 		printf '  FAIL  %-44s want %s, got %s %s\n' "$1" "$2" "$3" "$4"
-		failures=$((failures + 1))
 	fi
 }
 
@@ -87,15 +89,15 @@ expected() { # expected NAT_A NAT_B
 	esac
 }
 
-matrix() {
-	echo "NAT matrix (host behind nat_a, joiner behind nat_b):"
-	for a in "${TYPES[@]}"; do
-		for b in "${TYPES[@]}"; do
-			setup "$a" "$b"
-			transfer "$a <-> $b" peer_a peer_b "$(expected "$a" "$b")"
-		done
+# matrix_row NAT_A: one row of the NAT matrix (host behind nat_a, joiner
+# behind nat_b).
+matrix_row() {
+	local b
+	echo "NAT matrix, host behind $1:"
+	for b in "${TYPES[@]}"; do
+		setup "$1" "$b"
+		transfer "$1 <-> $b" peer_a peer_b "$(expected "$1" "$b")"
 	done
-
 }
 
 networks() {
@@ -106,15 +108,12 @@ networks() {
 	transfer "same LAN behind port-restricted" peer_a peer_a2 ok
 	setup blocked port-restricted
 	transfer "outbound UDP blocked" peer_a peer_b 4
-
 }
 
 # The pairs the matrix expects to fail, with miniupnpd on one router. It
-# needs an internet outside the documentation ranges, so the networks are
-# recreated around it.
+# needs an internet outside the reserved ranges, so its job has its own.
 portmap() {
 	echo "Port forwarding by the router (miniupnpd: UPnP, NAT-PMP, PCP):"
-	dc down -t 1 >/dev/null 2>&1
 	export INET=192.0.3
 	upnp_pair symmetric-random upnp symmetric-random "" ok
 	upnp_pair symmetric-random "" symmetric-random upnp ok
@@ -123,8 +122,6 @@ portmap() {
 	upnp_pair symmetric-random upnp-only symmetric-random "" ok
 	upnp_pair symmetric-random "" port-restricted upnp ok
 	PORTAL="$PORTAL --no-portmap" upnp_pair symmetric-random upnp symmetric-random "" 4
-	dc down -t 1 >/dev/null 2>&1
-	unset INET UPNP_A UPNP_B
 }
 
 # upnp_pair NAT_A UPNP_A NAT_B UPNP_B WANT: a transfer, then checks that
@@ -208,11 +205,58 @@ udp_run() {
 
 kv() { grep -oE "(^| )$1=[^ ]+" | cut -d= -f2; } # kv KEY: a value from key=value input
 
+# run_job N CMD...: CMD in compose project portal-e2e-N, on networks of
+# its own (198.18.0.0/15 is reserved for benchmarks), output to out/N.log.
+run_job() {
+	local n=$1
+	shift
+	export COMPOSE_PROJECT_NAME=portal-e2e-$n INET=198.18.$n LAN_A=10.1.$n LAN_B=10.2.$n
+	("$@") > "out/$n.log" 2>&1 || echo "  FAIL  $* stopped" >> "out/$n.log"
+	dc down -t 1 >/dev/null 2>&1
+}
+
+# kill_tree PID: kills PID and everything it started, children first, so
+# no job's subshell lives on to bring containers back up.
+kill_tree() {
+	local c
+	for c in $(pgrep -P "$1"); do kill_tree "$c"; done
+	kill "$1" 2>/dev/null
+}
+
+# stop: on Ctrl-C or kill, stops the jobs and takes their projects down.
+stop() {
+	local p
+	trap - INT TERM
+	echo "stopping..."
+	for p in $(jobs -p); do kill_tree "$p"; done
+	wait
+	for i in $(seq "$n"); do COMPOSE_PROJECT_NAME=portal-e2e-$i dc down -t 1 >/dev/null 2>&1 & done
+	wait
+	exit 130
+}
+
 dc build -q || exit 1
-for section in "${@:-matrix networks features}"; do
-	for s in $section; do $s; done
+n=0
+trap stop INT TERM
+todo=()
+sections=${*:-matrix networks features}
+for s in $sections; do
+	case $s in
+	matrix) for a in "${TYPES[@]}"; do todo+=("matrix_row $a"); done ;;
+	networks | features | portmap) todo+=("$s") ;;
+	*) echo "unknown section $s"; exit 2 ;;
+	esac
 done
-dc down -t 1 >/dev/null 2>&1
+mkdir -p out
+for job in "${todo[@]}"; do
+	while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+	n=$((n + 1))
+	# shellcheck disable=SC2086 # job is a function and its arguments
+	run_job $n $job &
+done
+wait
+for i in $(seq $n); do cat "out/$i.log"; done
+failures=$(for i in $(seq $n); do cat "out/$i.log"; done | grep -c '^  FAIL')
 if [ "$failures" != 0 ]; then
 	echo "$failures failed"
 	exit 1
