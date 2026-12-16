@@ -279,9 +279,10 @@ function dotplot(box, cats, pts, o) {
 }
 
 
-// Real-world profiles (test/bench/run.sh: fiber cable wifi far).
+// Real-world profiles (test/bench/run.sh: fiber cable wifi 5g far).
 const PROFS = [["fiber", "Fiber", "12 ms · 300 Mbit/s", 300], ["cable", "Cable", "30 ms · 50 Mbit/s", 50],
   ["wifi", "Wi-Fi", "25 ms · 80 Mbit/s · 0.05% loss", 80],
+  ["5g", "5G", "25 ms · 150 Mbit/s · 0.05% loss", 150],
   ["far", "Another continent", "160 ms · 200 Mbit/s · 0.01% loss", 200]];
 const OTHERS = ["tailcat", "croc", "wormhole", "iroh"];
 const raw = (sec, scen, tool, metric) => benchVal(sec, scen, tool, metric);

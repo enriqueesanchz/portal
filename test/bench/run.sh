@@ -20,7 +20,7 @@ mkdir -p out
 
 REPS=${REPS:-1}
 TOOLS=${TOOLS:-}
-PROFILES=${PROFILES:-"fiber cable wifi far"}
+PROFILES=${PROFILES:-"fiber cable wifi 5g far"}
 FILE_MB=${FILE_MB:-32}
 NAT_MB=${NAT_MB:-256} # a multiple of 64
 TIMEOUT=${TIMEOUT:-300}
@@ -37,16 +37,19 @@ results=${RESULTS:-out/results.tsv}
 #   fiber  12 ms RTT, 300 Mbit/s, ~20 ms buffer
 #   cable  30 ms RTT, ±2 ms, 50 Mbit/s, ~130 ms buffer (bufferbloat)
 #   wifi   25 ms RTT, ±5 ms, 80 Mbit/s, ~80 ms buffer, 0.05% loss in bursts of 5
+#   5g     25 ms RTT, ±5 ms, 150 Mbit/s, ~50 ms buffer, 0.05% loss in bursts of 5
 #   far    160 ms RTT (another continent), 200 Mbit/s, ~40 ms buffer, 0.01% loss
 declare -A PROFILE=(
 	[fiber]="delay 6ms rate 300mbit limit 700|delay 6ms"
 	[cable]="delay 15ms 2ms rate 50mbit limit 600|delay 15ms"
 	[wifi]="delay 12ms 5ms rate 80mbit loss gemodel 0.01% 20% 100% 0% limit 600|delay 13ms"
+	[5g]="delay 12ms 5ms rate 150mbit loss gemodel 0.01% 20% 100% 0% limit 800|delay 13ms"
 	[far]="delay 80ms rate 200mbit loss 0.01% limit 2000|delay 80ms"
 )
 declare -A ABOUT=([fiber]="fiber: 12 ms RTT, 300 Mbit/s, ~20 ms buffer"
 	[cable]="cable: 30 ms RTT, 50 Mbit/s, ~130 ms buffer"
 	[wifi]="Wi-Fi: 25 ms RTT ±5, 80 Mbit/s, 0.05% loss in bursts"
+	[5g]="5G: 25 ms RTT ±5, 150 Mbit/s, 0.05% loss in bursts"
 	[far]="another continent: 160 ms RTT, 200 Mbit/s, 0.01% loss")
 for s in $PROFILES; do [ -n "${PROFILE[$s]:-}" ] || { echo "unknown profile $s"; exit 2; }; done
 
