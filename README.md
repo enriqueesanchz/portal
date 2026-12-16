@@ -246,7 +246,6 @@ make check    # lint and test: what CI runs besides e2e
 make bench    # in-process throughput benchmark
 make fuzz     # every fuzz target in turn (FUZZTIME=30s each)
 make e2e      # real binaries across emulated NATs (docker compose)
-make perf     # portal vs plain TCP, with emulated latency and loss
 make compare  # portal vs similar tools (see BENCHMARK.md)
 make report   # draw the benchmark results as an HTML page
 ```

@@ -545,10 +545,7 @@ scenario disables offloads and GSO on both ends.
   open↔symmetric, two peers on one LAN, blocked UDP, TCP forwarding, a
   live-video-like UDP stream (1316-byte datagrams, fragmented at first: none
   may be lost), reuse of a burned ticket, and routers that forward ports on
-  request. `make perf` puts portal next to plain TCP (kernel CUBIC, default
-  buffers, no encryption) on the same paths, with netem latency and loss on
-  the NAT router, so results are read as a ratio on whatever machine runs
-  them.
+  request.
 * **Benchmarks** (`make compare`, `test/bench`) put portal next to similar
   tools on fixed paths, every NAT pair, and real-world profiles: a
   bottleneck with its own queue, in-order jitter and rare bursty loss.

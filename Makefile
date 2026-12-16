@@ -1,7 +1,7 @@
 # Every target runs inside Docker; nothing is installed on the host.
 DEV := UID=$(shell id -u) GID=$(shell id -g) docker compose -f docker/dev.compose.yaml run --rm dev
 
-.PHONY: build test vet lint lint-go lint-sh check bench e2e perf compare compare-tools report fuzz shell tidy down
+.PHONY: build test vet lint lint-go lint-sh check bench e2e compare compare-tools report fuzz shell tidy down
 
 # make build [GOOS=android GOARCH=arm64]: static binary in the repo root,
 # named portal or portal-GOOS-GOARCH when cross-compiling.
@@ -42,8 +42,6 @@ shell:
 	$(DEV) sh
 e2e:
 	test/e2e/run.sh
-perf:
-	test/e2e/run.sh perf
 # make report: test/bench/out/report.html from the bench's results
 report:
 	$(DEV) sh -c 'go run ./test/bench/report test/bench/out/real.tsv test/bench/out/fixed.tsv > test/bench/out/report.html'
