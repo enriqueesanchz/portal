@@ -168,7 +168,7 @@ the file as a secret.
 ## Limits
 - **Both sides behind symmetric NAT** (mobile, many CGNAT and corporate
   networks): no direct path is possible, so portal fails and says so.
-- **Outbound UDP must work.** There is no TCP fallback.
+- **Outbound UDP must work.** The tunnel itself always runs over UDP.
 - **The ticket is a secret.** Whoever has it can read your addresses from
   the DHT and connect in your peer's place. `--confirm` catches that, since
   their code won't match.
