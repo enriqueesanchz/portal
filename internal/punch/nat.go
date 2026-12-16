@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -57,29 +58,44 @@ const maxSequentialDelta = 64
 // ErrUDPBlocked means no STUN server answered.
 var ErrUDPBlocked = errors.New("no STUN server answered: outbound UDP seems blocked (portal has no TCP fallback)")
 
-// Discover queries the STUN servers one after another (order matters: it is
-// how sequential port allocation is detected) and classifies the NAT.
+// Discover queries the STUN servers and classifies the NAT. Names are
+// resolved and servers asked all at once, but the first requests leave in
+// the servers' order: a NAT that allocates ports sequentially gives them
+// in that order, which is how it is detected.
 func (s *Socket) Discover(ctx context.Context, servers []string) (NAT, error) {
-	var mapped []netip.AddrPort
+	s.nat64 = discoverNAT64(ctx)
+	addrs := make([]netip.AddrPort, len(servers))
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, srv := range servers {
+		wg.Go(func() { addrs[i], errs[i] = resolve(ctx, srv) })
+	}
+	wg.Wait()
+	qctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
 	var resolveErr error
 	resolved := 0
-	s.nat64 = discoverNAT64(ctx)
-	for _, srv := range servers {
-		addr, err := resolve(ctx, srv)
-		if err != nil {
-			resolveErr = err
+	var waits []func(context.Context) (netip.AddrPort, error)
+	for i, addr := range addrs {
+		if errs[i] != nil {
+			resolveErr = errs[i]
 			continue
 		}
-		addr = via64(s.nat64, addr)
 		resolved++
-		qctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		m, err := s.stunQuery(qctx, addr)
-		cancel()
-		if err == nil {
+		waits = append(waits, s.stunQuery(via64(s.nat64, addr)))
+	}
+	answers := make([]netip.AddrPort, len(waits))
+	for i, wait := range waits {
+		wg.Go(func() { answers[i], _ = wait(qctx) })
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return NAT{}, ctx.Err()
+	}
+	var mapped []netip.AddrPort
+	for _, m := range answers {
+		if m.IsValid() {
 			mapped = append(mapped, m)
-		}
-		if ctx.Err() != nil {
-			return NAT{}, ctx.Err()
 		}
 	}
 	switch {

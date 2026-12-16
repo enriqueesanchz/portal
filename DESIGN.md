@@ -105,10 +105,11 @@ deployments (`--dht`), not for the public DHT.
 
 ## NAT discovery
 
-`Socket.Discover` queries the STUN servers in order and classifies the
-mapping: mapped address is local → `Open`; same mapping for every server →
-`Cone`; different ports with every step within ±64 → `Symmetric`
-(sequential, predictable); otherwise `SymmetricRandom`. A random NAT
+`Socket.Discover` asks the STUN servers at once, their first requests
+leaving in order (a sequential NAT allocates ports in that order), and
+classifies the mapping: mapped address is local → `Open`; same mapping
+for every server → `Cone`; different ports with every step within ±64 →
+`Symmetric` (sequential, predictable); otherwise `SymmetricRandom`. A random NAT
 passes one step with probability ~0.2%, and taking it for sequential costs
 the birthday attack, so the default uses three servers: two steps make
 that ~4 in a million. Filtering isn't

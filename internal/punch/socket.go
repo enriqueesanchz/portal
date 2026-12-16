@@ -153,34 +153,42 @@ func (s *Socket) demux(ctx context.Context) {
 
 var errSTUNTimeout = errors.New("stun: no response")
 
-// stunQuery asks one server for our mapped address, retransmitting as RFC
-// 8489 suggests (doubling intervals) until ctx expires.
-func (s *Socket) stunQuery(ctx context.Context, server netip.AddrPort) (netip.AddrPort, error) {
+// stunQuery asks one server for our mapped address. The first request
+// leaves before it returns, so the order of calls is the order on the
+// wire; the returned wait retransmits it as RFC 8489 suggests (doubling
+// intervals) until the answer comes or ctx expires.
+func (s *Socket) stunQuery(server netip.AddrPort) (wait func(context.Context) (netip.AddrPort, error)) {
 	id, req := stun.Request()
 	ch := make(chan netip.AddrPort, 1)
 	s.mu.Lock()
 	s.stunWait[id] = ch
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.stunWait, id)
-		s.mu.Unlock()
-	}()
-	wait := 100 * time.Millisecond
-	for {
-		if err := s.WriteTo(req, server); err != nil {
-			return netip.AddrPort{}, err
+	sendErr := s.WriteTo(req, server)
+	return func(ctx context.Context) (netip.AddrPort, error) {
+		defer func() {
+			s.mu.Lock()
+			delete(s.stunWait, id)
+			s.mu.Unlock()
+		}()
+		if sendErr != nil {
+			return netip.AddrPort{}, sendErr
 		}
-		t := time.NewTimer(wait)
-		select {
-		case m := <-ch:
-			t.Stop()
-			return m, nil
-		case <-ctx.Done():
-			t.Stop()
-			return netip.AddrPort{}, errSTUNTimeout
-		case <-t.C:
-			wait *= 2
+		every := 100 * time.Millisecond
+		for {
+			t := time.NewTimer(every)
+			select {
+			case m := <-ch:
+				t.Stop()
+				return m, nil
+			case <-ctx.Done():
+				t.Stop()
+				return netip.AddrPort{}, errSTUNTimeout
+			case <-t.C:
+				every *= 2
+				if err := s.WriteTo(req, server); err != nil {
+					return netip.AddrPort{}, err
+				}
+			}
 		}
 	}
 }
