@@ -21,7 +21,8 @@ type status struct {
 	live   bool
 	color  bool
 	quiet  bool
-	width  func() int // terminal columns, 0 if unknown
+	width  func() int  // terminal columns, 0 if unknown
+	front  func() bool // whether we may draw: not while a background job
 	active []step
 	last   connect.Step // highest finished step, -1 for none
 	ticker func() string
@@ -220,7 +221,7 @@ func (s *status) clear() {
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 func (s *status) redraw() {
-	if !s.live || s.paused || s.quiet {
+	if !s.live || s.paused || s.quiet || s.front != nil && !s.front() {
 		return
 	}
 	var line string
@@ -268,7 +269,10 @@ func truncate(line string, n int) string {
 			continue
 		}
 		if visible == n {
-			return line[:i] + reset
+			if strings.Contains(line[:i], "\x1b") {
+				return line[:i] + reset
+			}
+			return line[:i]
 		}
 		_, size := utf8.DecodeRuneInString(line[i:])
 		i += size

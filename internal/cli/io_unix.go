@@ -32,6 +32,13 @@ func termWidth(fd uintptr) int {
 	return int(ws.Col)
 }
 
+// inForeground reports whether we are the foreground job of the terminal
+// on fd. A background job (portal &) must not redraw over the shell's line.
+func inForeground(fd uintptr) bool {
+	pgrp, err := unix.IoctlGetInt(int(fd), unix.TIOCGPGRP)
+	return err != nil || pgrp == unix.Getpgrp()
+}
+
 func isTerminal(f *os.File) bool {
 	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
 	return err == nil
@@ -81,15 +88,17 @@ func openFIFO(path string) (*os.File, string, error) {
 }
 
 // pollable re-opens a pipe on stdin in non-blocking mode so it supports
-// deadlines. Other kinds of files are returned unchanged.
-func pollable(f *os.File) *os.File {
+// deadlines. Other kinds of files are returned unchanged. restore puts the
+// pipe back in blocking mode: it may be shared with the programs that run
+// after us (producer | { portal; cat; }).
+func pollable(f *os.File) (_ *os.File, restore func()) {
 	st, err := f.Stat()
 	if err != nil || st.Mode()&os.ModeNamedPipe == 0 {
-		return f
+		return f, func() {}
 	}
 	fd := f.Fd() // calling Fd again would switch the fd back to blocking
 	if err := syscall.SetNonblock(int(fd), true); err != nil {
-		return f
+		return f, func() {}
 	}
-	return os.NewFile(fd, f.Name())
+	return os.NewFile(fd, f.Name()), func() { _ = syscall.SetNonblock(int(fd), false) }
 }

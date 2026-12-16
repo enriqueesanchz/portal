@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -107,7 +108,12 @@ type options struct {
 
 func parse(args []string, stderr io.Writer) (*options, error) {
 	o := &options{stun: os.Getenv("PORTAL_STUN"), dht: os.Getenv("PORTAL_DHT")}
-	o.noPortmap, _ = strconv.ParseBool(os.Getenv("PORTAL_NO_PORTMAP"))
+	if v := os.Getenv("PORTAL_NO_PORTMAP"); v != "" {
+		var err error
+		if o.noPortmap, err = strconv.ParseBool(v); err != nil {
+			return nil, fmt.Errorf("PORTAL_NO_PORTMAP: %q is not 1, 0, true or false", v)
+		}
+	}
 	fs := flag.NewFlagSet("portal", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
@@ -133,8 +139,8 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.IntVar(&o.lanes, "lanes", defaultLanes, "")
 	if v := os.Getenv("PORTAL_LANES"); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil {
-			return nil, fmt.Errorf("PORTAL_LANES: %q is not a number", v)
+		if err != nil || n < 1 || n > connect.MaxLanes {
+			return nil, fmt.Errorf("PORTAL_LANES: %q is not a number between 1 and %d", v, connect.MaxLanes)
 		}
 		o.lanes = n
 	}
@@ -156,6 +162,9 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	}
 	if o.lanes < 1 || o.lanes > connect.MaxLanes {
 		return nil, fmt.Errorf("--lanes must be between 1 and %d", connect.MaxLanes)
+	}
+	if o.fifo.set && !haveFIFO {
+		return nil, errors.New("--fifo is not supported on this system")
 	}
 	o.ticket = strings.Join(words, "")
 	if len(words) > 1 {
@@ -266,14 +275,16 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	// Spinners and colours only on a terminal, and not mixed with -v logs.
 	errTTY := false
 	var width func() int
+	var front func() bool
 	if f, ok := stderr.(*os.File); ok {
 		errTTY = isTerminal(f) && enableANSI(f)
 		fd := f.Fd()
 		width = func() int { return termWidth(fd) }
+		front = func() bool { return inForeground(fd) }
 	}
 	live := errTTY && !o.verbose
 	st := newStatus(stderr, live, live && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb", o.quiet)
-	st.width = width
+	st.width, st.front = width, front
 	defer func() {
 		if err != nil {
 			st.fail()
@@ -282,9 +293,32 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	}()
 	topts.Log, topts.Warn = log, func(f string, a ...any) { st.say("portal: "+f, a...) }
 
-	// First signal: stop sending and flush. Second signal: default action.
+	// First signal: stop sending and flush. Second signal: exit at once,
+	// cleaning up only what onKill holds.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	context.AfterFunc(ctx, stop)
+	var killMu sync.Mutex
+	var killed []func()
+	onKill := func(f func()) {
+		killMu.Lock()
+		killed = append(killed, f)
+		killMu.Unlock()
+	}
+	if live {
+		onKill(func() { fmt.Fprint(stderr, "\r\x1b[2K") }) // the live line
+	}
+	context.AfterFunc(ctx, func() {
+		stop()
+		again := make(chan os.Signal, 1)
+		signal.Notify(again, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			<-again
+			killMu.Lock()
+			for _, f := range killed {
+				f()
+			}
+			os.Exit(exitInterrupted)
+		}()
+	})
 
 	bootstrap := split(o.dht)
 	if len(bootstrap) == 0 {
@@ -297,7 +331,7 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 	defer store.Close()
 	cfg := connect.Config{
 		STUN: split(o.stun), Store: store, Log: log, Progress: progress(st),
-		Confirm: o.confirm, Prompt: confirmPrompt(st, terminalPrompt()), Port: o.port, PunchTimeout: o.punchTimeout,
+		Confirm: o.confirm, Prompt: confirmPrompt(ctx, st, terminalPrompt()), Port: o.port, PunchTimeout: o.punchTimeout,
 		Lanes: o.lanes, NoPortmap: o.noPortmap,
 	}
 	if o.keylog != "" {
@@ -319,10 +353,14 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		}
 		defer os.Remove(path)
 		defer f.Close()
+		onKill(func() { os.Remove(path) })
 		topts.Input = drainOnCancel(ctx, f)
 		cfg.OnTicket = func(t ticket.Ticket) { showTicket(st, t, path) }
 	} else if !inTTY || !haveFIFO {
-		topts.Input = drainOnCancel(ctx, pollable(stdin))
+		in, restore := pollable(stdin)
+		defer restore()
+		onKill(restore)
+		topts.Input = drainOnCancel(ctx, in)
 	}
 	if cfg.OnTicket == nil {
 		cfg.OnTicket = func(t ticket.Ticket) { showTicket(st, t, "") }
@@ -340,6 +378,14 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		out.first = func() { st.show(nil) }
 	}
 	topts.Output = out
+
+	for i := range topts.Local {
+		f := &topts.Local[i]
+		if err := f.Bind(); err != nil {
+			return fmt.Errorf("-L %s: %w", f.Listen, err)
+		}
+		defer f.Close()
+	}
 
 	var sess *connect.Session
 	if o.ticket == "" {
@@ -359,10 +405,8 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 		st.note("Forwarding %s to %s on the peer", f.Listen, f.Target)
 	}
 	m.start, m.conn = time.Now(), sess.Conn
-	if m.down.Load() == 0 {
-		st.show(m.liveLine(st))
-	}
-	err = tunnel.Run(ctx, sess.Conn, sess.Control, sess.Role == ticket.Host, sess.Lanes(), topts)
+	st.show(m.liveLine(st))
+	err = tunnel.Run(ctx, sess.Conn, sess.Control, sess.Role == ticket.Host, m.watch(sess.Lanes()), topts)
 	st.show(nil)
 	if err == nil && !topts.Persistent {
 		// Start below unterminated output. Through a pipe the other

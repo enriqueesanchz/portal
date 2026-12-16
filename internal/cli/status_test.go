@@ -90,4 +90,8 @@ func TestTruncateKeepsEscapes(t *testing.T) {
 	if got := truncate("short", 10); got != "short" {
 		t.Errorf("got %q", got)
 	}
+	// Without colours (NO_COLOR) no escape sequence is added.
+	if got := truncate("plain text here", 5); got != "plain" {
+		t.Errorf("got %q", got)
+	}
 }

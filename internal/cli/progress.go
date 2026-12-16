@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/netip"
@@ -109,7 +110,7 @@ func showTicket(s *status, t ticket.Ticket, fifo string) {
 
 // confirmPrompt shows the code next to the question, with the live line
 // hidden while the user answers.
-func confirmPrompt(s *status, ask connect.Prompter) connect.Prompter {
+func confirmPrompt(ctx context.Context, s *status, ask connect.Prompter) connect.Prompter {
 	if ask == nil {
 		return nil
 	}
@@ -117,7 +118,24 @@ func confirmPrompt(s *status, ask connect.Prompter) connect.Prompter {
 		s.pause()
 		defer s.resume()
 		s.say("Peer at %s. Code: %s", remote, s.paint(bold, code))
-		return ask(remote, code)
+		// Reading the terminal can't be interrupted, and Ctrl+C must not
+		// count as an answer: give up on the read instead.
+		type answer struct {
+			ok  bool
+			err error
+		}
+		got := make(chan answer, 1)
+		go func() {
+			ok, err := ask(remote, code)
+			got <- answer{ok, err}
+		}()
+		select {
+		case a := <-got:
+			return a.ok, a.err
+		case <-ctx.Done():
+			s.say("")
+			return false, ctx.Err()
+		}
 	}
 }
 
@@ -127,16 +145,41 @@ func confirmPrompt(s *status, ask connect.Prompter) connect.Prompter {
 type meter struct {
 	up, down atomic.Int64
 	start    time.Time
-	conn     *quic.Conn
+	conn     *quic.Conn // the main connection
 	wire     bool
+
+	mu    sync.Mutex
+	lanes []*quic.Conn // forwarded connections are spread over these too
+}
+
+// watch passes the session's lanes on, counting their traffic as well.
+func (m *meter) watch(lanes <-chan *quic.Conn) <-chan *quic.Conn {
+	out := make(chan *quic.Conn, connect.MaxLanes) // never blocks, like lanes
+	go func() {
+		defer close(out)
+		for l := range lanes {
+			m.mu.Lock()
+			m.lanes = append(m.lanes, l)
+			m.mu.Unlock()
+			out <- l
+		}
+	}()
+	return out
 }
 
 func (m *meter) totals() (up, down int64) {
-	if m.wire {
-		st := m.conn.ConnectionStats()
-		return int64(st.BytesSent), int64(st.BytesReceived)
+	if !m.wire {
+		return m.up.Load(), m.down.Load()
 	}
-	return m.up.Load(), m.down.Load()
+	m.mu.Lock()
+	conns := append([]*quic.Conn{m.conn}, m.lanes...)
+	m.mu.Unlock()
+	for _, c := range conns {
+		st := c.ConnectionStats()
+		up += int64(st.BytesSent)
+		down += int64(st.BytesReceived)
+	}
+	return up, down
 }
 
 type countReader struct {

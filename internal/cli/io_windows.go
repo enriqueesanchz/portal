@@ -66,4 +66,7 @@ func openFIFO(string) (*os.File, string, error) {
 	return nil, "", errors.New("--fifo is not supported on Windows")
 }
 
-func pollable(f *os.File) *os.File { return f }
+func pollable(f *os.File) (*os.File, func()) { return f, func() {} }
+
+// inForeground: a Windows console has no background jobs.
+func inForeground(uintptr) bool { return true }

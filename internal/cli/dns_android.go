@@ -16,7 +16,11 @@ func init() {
 	if _, err := os.Stat("/etc/resolv.conf"); err == nil {
 		return
 	}
-	servers := nameservers(filepath.Join(os.Getenv("PREFIX"), "etc/resolv.conf"))
+	prefix := os.Getenv("PREFIX")
+	if prefix == "" {
+		prefix = "/data/data/com.termux/files/usr"
+	}
+	servers := nameservers(filepath.Join(prefix, "etc/resolv.conf"))
 	if len(servers) == 0 {
 		servers = []string{"1.1.1.1", "8.8.8.8"}
 	}
