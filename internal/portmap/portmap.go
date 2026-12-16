@@ -93,7 +93,7 @@ func Map(ctx context.Context, port uint16, log *slog.Logger) (*Mapping, error) {
 			continue
 		}
 		if win != nil { // two routers answered: keep one mapping
-			go func() { _ = r.m.remove(context.WithoutCancel(ctx)) }() // best effort; the lease expires anyway
+			go removeQuietly(ctx, r.m) // keep one mapping
 			continue
 		}
 		win = &r
@@ -112,7 +112,7 @@ func Map(ctx context.Context, port uint16, log *slog.Logger) (*Mapping, error) {
 		win = &result{u, ext, granted, nil}
 	}
 	if !win.ext.Addr().Is4() || win.ext.Port() == 0 {
-		go func() { _ = win.m.remove(context.WithoutCancel(ctx)) }() // best effort, as above
+		go removeQuietly(ctx, win.m)
 		return nil, errors.New("portmap: router gave an invalid public address " + win.ext.String())
 	}
 	log.Debug("portmap: mapped", "via", win.m, "external", win.ext, "lease", win.granted)
@@ -120,6 +120,15 @@ func Map(ctx context.Context, port uint16, log *slog.Logger) (*Mapping, error) {
 	mp := &Mapping{External: win.ext, Via: win.m.String(), m: win.m, log: log, stop: stop, done: make(chan struct{})}
 	go mp.renew(rctx, win.granted)
 	return mp, nil
+}
+
+// removeQuietly asks the router to remove a mapping we won't use, waiting
+// at most a second, even if ctx has ended. It is best effort: the lease
+// expires anyway.
+func removeQuietly(ctx context.Context, m mapper) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_ = m.remove(ctx)
 }
 
 // renew keeps the mapping alive at half its lifetime. If the router moves
