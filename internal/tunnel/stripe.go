@@ -34,6 +34,9 @@ var chunkPool = sync.Pool{New: func() any { b := make([]byte, frameHdr+chunkSize
 // streams failing.
 type errOutput struct{ error }
 
+// errInput wraps a failure to read our input, other than its end.
+type errInput struct{ error }
+
 var errShortStripe = errors.New("striped stream ended early")
 
 type striper struct {
@@ -69,7 +72,7 @@ func (s *striper) addRecv(st *quic.ReceiveStream) {
 	s.mu.Lock()
 	if s.err != nil {
 		s.mu.Unlock()
-		st.CancelRead(codeOutputGone)
+		st.CancelRead(codeAborted)
 		return
 	}
 	s.recvs = append(s.recvs, st)
@@ -82,9 +85,12 @@ func (s *striper) addRecv(st *quic.ReceiveStream) {
 func (s *striper) addSend(st *quic.SendStream) {
 	s.mu.Lock()
 	s.sends = append(s.sends, st)
-	if s.sendEnd {
+	switch {
+	case s.sendEnd && s.sendErr != nil:
+		st.CancelWrite(codeAborted)
+	case s.sendEnd:
 		go s.finish(st, s.total)
-	} else {
+	default:
 		s.sendWG.Add(1) // before sendAll's Wait: both hold mu
 		go func() {
 			defer s.sendWG.Done()
@@ -110,9 +116,11 @@ func (s *striper) send(st *quic.SendStream) {
 		}
 	}
 	s.mu.Lock()
-	total := s.total
+	total, failed := s.total, s.sendErr != nil
 	s.mu.Unlock()
-	s.finish(st, total)
+	if !failed { // else sendAll resets the stream: no end frame
+		s.finish(st, total)
+	}
 }
 
 // finish sends the end frame and FIN.
@@ -146,7 +154,7 @@ func (s *striper) sendAll(in io.Reader) error {
 		err = s.sendErr
 		s.mu.Unlock()
 		if rerr != nil && rerr != io.EOF {
-			err = rerr
+			err = errInput{rerr}
 		}
 		if err != nil || rerr != nil {
 			break
@@ -154,6 +162,9 @@ func (s *striper) sendAll(in io.Reader) error {
 	}
 	s.mu.Lock()
 	s.total, s.sendEnd = seq, true
+	if s.sendErr == nil {
+		s.sendErr = err // nil at the end of input
+	}
 	s.mu.Unlock()
 	close(s.chunks)
 	s.sendWG.Wait()
@@ -164,7 +175,7 @@ func (s *striper) sendAll(in io.Reader) error {
 	}
 	if err != nil {
 		for _, st := range s.sends {
-			st.CancelWrite(codeOutputGone)
+			st.CancelWrite(codeAborted)
 		}
 	}
 	return err
@@ -178,6 +189,8 @@ func (s *striper) recvAll() error {
 	for {
 		b, ok := s.pending[s.next]
 		switch {
+		case s.end && s.next == s.peerTotal: // complete, whatever fails later
+			return nil
 		case s.err != nil:
 			return s.err
 		case ok:
@@ -191,12 +204,10 @@ func (s *striper) recvAll() error {
 			if err != nil {
 				s.fail(errOutput{err})
 				for _, st := range s.recvs {
-					st.CancelRead(codeOutputGone)
+					st.CancelRead(codeAborted)
 				}
 				return s.err
 			}
-		case s.end && s.next == s.peerTotal:
-			return nil
 		default:
 			s.cond.Wait()
 		}

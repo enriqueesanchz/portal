@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
+	"net"
 	"os"
 	"slices"
 	"strconv"
@@ -20,14 +21,32 @@ func TestReassembleStale(t *testing.T) {
 	if got := u.reassemble(1, frag(7, 1, 2, "old")); got != nil {
 		t.Fatalf("got %q from one of two fragments", got)
 	}
-	// The message number wraps around: a fragment left from long ago
-	// must not be joined with a new datagram's.
+	// A fragment older than partialAge must not be joined with a new
+	// datagram's that has the same message number.
 	u.partial[partKey{1, 7}].since = time.Now().Add(-2 * partialAge)
 	if got := u.reassemble(1, frag(7, 0, 2, "new0")); got != nil {
 		t.Fatalf("joined with a stale fragment: %q", got)
 	}
 	if got := string(u.reassemble(1, frag(7, 1, 2, "new1"))); got != "new0new1" {
 		t.Fatalf("got %q, want new0new1", got)
+	}
+}
+
+// The peer forgetting a flow we opened drops it here too, so the next
+// datagram from our client announces it again; flows the peer opened are
+// the peer's to close.
+func TestUDPClosed(t *testing.T) {
+	u := &udpTable{flows: map[uint32]*udpFlow{
+		1: {local: &net.UDPConn{}},  // ours: -L
+		2: {remote: &net.UDPConn{}}, // the peer's: -x
+	}}
+	u.closed(1)
+	u.closed(2)
+	if _, ok := u.flows[1]; ok {
+		t.Error("our flow survived the peer closing it")
+	}
+	if _, ok := u.flows[2]; !ok {
+		t.Error("the peer closed a flow it opened itself")
 	}
 }
 

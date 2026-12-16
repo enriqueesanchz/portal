@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +98,37 @@ func testPipe(t *testing.T, lanes int) {
 	}
 }
 
+// failingReader returns its data, then an error that isn't EOF.
+type failingReader struct{ r io.Reader }
+
+func (f failingReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err == io.EOF {
+		return n, errors.New("disk on fire")
+	}
+	return n, err
+}
+
+// A failure to read the input must not pass for its end: the peer would
+// take what it got for the whole stream.
+func TestInputError(t *testing.T) {
+	host, join, herr, jerr := pair(t, connect.Config{}, connect.Config{})
+	if herr != nil || jerr != nil {
+		t.Fatalf("connect: host %v, join %v", herr, jerr)
+	}
+	errs := make(chan error, 1)
+	go func() {
+		errs <- tunnel.Run(t.Context(), host.Conn, host.Control, true, host.Lanes(),
+			tunnel.Options{Input: failingReader{bytes.NewReader(make([]byte, 1<<20))}, Output: io.Discard})
+	}()
+	jerr = tunnel.Run(t.Context(), join.Conn, join.Control, false, join.Lanes(),
+		tunnel.Options{Input: bytes.NewReader(nil), Output: io.Discard})
+	herr = <-errs
+	if herr == nil || !strings.Contains(herr.Error(), "disk on fire") || jerr == nil {
+		t.Fatalf("host %v, join %v", herr, jerr)
+	}
+}
+
 func TestConfirm(t *testing.T) {
 	var codes [2]string
 	prompt := func(i int, answer bool) connect.Prompter {
@@ -144,17 +176,27 @@ func TestForwardTCPAndUDP(t *testing.T) {
 			echoUDP.WriteToUDPAddrPort(b[:n], from)
 		}
 	}()
-	expose := func(s string) tunnel.Target { x, _ := tunnel.ParseExpose(s); return x }
-	fwd := func(s string) tunnel.Forward { f, _ := tunnel.ParseForward(s); return f }
-	tcpTarget, udpTarget := echoTCP.Addr().String(), "udp:"+echoUDP.LocalAddr().String()
+	tcpTarget := tunnel.Target{Addr: echoTCP.Addr().String()}
+	udpTarget := tunnel.Target{UDP: true, Addr: echoUDP.LocalAddr().String()}
+	// Local ports the system picks, bound before the tunnel starts.
+	local := []tunnel.Forward{
+		{Listen: "127.0.0.1:0", Target: tcpTarget},
+		{Listen: "127.0.0.1:0", Target: udpTarget},
+		{Listen: "127.0.0.1:0", Target: tunnel.Target{Addr: "localhost:9"}}, // not exposed
+	}
+	for i := range local {
+		if err := local[i].Bind(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tcpPort, udpPort, refusedPort := local[0].Addr().String(), local[1].Addr().String(), local[2].Addr().String()
 	go tunnel.Run(t.Context(), host.Conn, host.Control, true, host.Lanes(), tunnel.Options{
-		Persistent: true, Expose: []tunnel.Target{expose(tcpTarget), expose(udpTarget)}})
+		Persistent: true, Expose: []tunnel.Target{tcpTarget, udpTarget}})
 	go tunnel.Run(t.Context(), join.Conn, join.Control, false, join.Lanes(), tunnel.Options{
-		Persistent: true, Local: []tunnel.Forward{fwd("34567:" + tcpTarget), fwd("udp:34568:" + udpTarget[4:]), fwd("34569:9")}})
-	time.Sleep(100 * time.Millisecond) // listeners start asynchronously
+		Persistent: true, Local: local})
 
 	for range 3 { // round robin: each over another lane
-		c, err := net.Dial("tcp", "127.0.0.1:34567")
+		c, err := net.Dial("tcp", tcpPort)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +207,7 @@ func TestForwardTCPAndUDP(t *testing.T) {
 		}
 	}
 
-	u, _ := net.Dial("udp", "127.0.0.1:34568")
+	u, _ := net.Dial("udp", udpPort)
 	u.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 64)
 	u.Write([]byte("ping"))
@@ -173,7 +215,7 @@ func TestForwardTCPAndUDP(t *testing.T) {
 		t.Fatalf("udp echo: %q, %v", buf[:n], err)
 	}
 	// Datagrams larger than a QUIC datagram can be are split and put back
-	// together (QUIC starts at 1280-byte packets).
+	// together (QUIC starts at 1200-byte packets).
 	for _, size := range []int{1316, 1452, 9000} {
 		big := make([]byte, size)
 		rand.Read(big)
@@ -185,12 +227,13 @@ func TestForwardTCPAndUDP(t *testing.T) {
 	}
 
 	// A target the host did not expose is refused.
-	r, err := net.Dial("tcp", "127.0.0.1:34569")
-	if err == nil {
-		r.SetReadDeadline(time.Now().Add(5 * time.Second))
-		if n, _ := r.Read(buf); n != 0 {
-			t.Fatal("unexposed target was reachable")
-		}
+	r, err := net.Dial("tcp", refusedPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, _ := r.Read(buf); n != 0 {
+		t.Fatal("unexposed target was reachable")
 	}
 }
 

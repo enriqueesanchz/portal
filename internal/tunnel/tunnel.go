@@ -1,6 +1,7 @@
 // Package tunnel moves bytes over an authenticated QUIC connection: the
-// pipe for stdin/stdout, striped over the lanes' streams (stripe.go), one stream per forwarded TCP connection, and QUIC datagrams for
-// forwarded UDP.
+// pipe for stdin/stdout, striped over the lanes' streams (stripe.go), one
+// stream per forwarded TCP connection, and QUIC datagrams for forwarded
+// UDP (forward.go).
 package tunnel
 
 import (
@@ -18,15 +19,21 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// Application error codes, for streams and for the connection.
+// Why we close the connection.
 const (
 	codeDone        quic.ApplicationErrorCode = 0
 	codeInterrupted quic.ApplicationErrorCode = 2
-	codeClosedOut   quic.ApplicationErrorCode = 3
-	codeOutputGone  quic.StreamErrorCode      = 3
-	codeForbidden   quic.StreamErrorCode      = 4
-	codeDialFailed  quic.StreamErrorCode      = 5
+	codeClosedOut   quic.ApplicationErrorCode = 3 // our output was closed
 	codeLaneLost    quic.ApplicationErrorCode = 4
+	codeInputFailed quic.ApplicationErrorCode = 5 // reading our input failed
+)
+
+// Why we reset a stream.
+const (
+	codeAborted    quic.StreamErrorCode = 3 // the pipe failed on our side
+	codeForbidden  quic.StreamErrorCode = 4
+	codeDialFailed quic.StreamErrorCode = 5 // the forward's target refused
+	codeReset      quic.StreamErrorCode = 6 // a forwarded connection broke
 )
 
 // Stream types, sent as the first byte of every data stream.
@@ -41,6 +48,7 @@ const (
 	ctlUDPOpen    = 2 // flow id(4) target
 	ctlUDPRefused = 3 // flow id(4)
 	ctlDoneAck    = 4 // we got your ctlDone
+	ctlUDPClosed  = 5 // flow id(4): we forgot this flow (idle, or no target)
 )
 
 // ErrInterrupted is returned when ctx is cancelled (Ctrl+C).
@@ -77,6 +85,8 @@ type tunnel struct {
 	doneAcked                chan struct{} // the peer got our ctlDone
 	doneAckedOnce            sync.Once
 	outputGone               atomic.Bool
+	inputErr                 atomic.Pointer[error] // reading Input failed
+	recvErr                  atomic.Pointer[error] // the pipe broke while receiving
 	udp                      udpTable
 }
 
@@ -125,8 +135,8 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 				}
 				t.addLane(connCtx, l)
 				go t.acceptStripes(connCtx, l)
-				// A lane that can't take a stream is dying; the lane
-				// watcher reports that.
+				// A lane that can't take a stream is dying. The pipe
+				// then fails on its stripe; forwards picked for it fail.
 				_ = t.openStripe(connCtx, l)
 			case <-connCtx.Done():
 				return
@@ -151,6 +161,12 @@ func Run(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, host bool, lan
 		conn.CloseWithError(codeDone, "")
 		return nil
 	case <-connCtx.Done():
+		if err := t.inputErr.Load(); err != nil {
+			return fmt.Errorf("reading the input: %w", *err)
+		}
+		if err := t.recvErr.Load(); err != nil {
+			return fmt.Errorf("receiving: %w", *err)
+		}
 		if finished != nil && t.allThrough() {
 			return nil // how the connection ends doesn't matter then
 		}
@@ -209,6 +225,8 @@ func (t *tunnel) closeReason(err error) error {
 			return errors.New("peer's output was closed")
 		case codeLaneLost:
 			return errors.New("one of the parallel connections failed")
+		case codeInputFailed:
+			return errors.New("peer could not read its input")
 		}
 		return fmt.Errorf("peer closed the tunnel: %s", app.ErrorMessage)
 	}
@@ -265,7 +283,7 @@ func (t *tunnel) conns() []*quic.Conn {
 // pick spreads forwarded connections over the lanes.
 func (t *tunnel) pick() *quic.Conn {
 	c := t.conns()
-	return c[int(t.next.Add(1))%len(c)]
+	return c[t.next.Add(1)%uint32(len(c))]
 }
 
 func (t *tunnel) closeLanes() {
@@ -306,11 +324,19 @@ func (t *tunnel) pipe(st *striper) {
 		if t.opts.Input != nil {
 			in = onlyReader{t.opts.Input}
 		}
-		if err := st.sendAll(in); err != nil {
+		err := st.sendAll(in)
+		var ie errInput
+		switch {
+		case errors.As(err, &ie):
+			// The peer must not take what it got for the whole stream.
+			t.inputErr.Store(&ie.error)
+			t.conn.CloseWithError(codeInputFailed, "input failed")
+		case err != nil:
 			t.opts.Log.Debug("pipe send", "err", err)
 		}
 	}()
-	defer close(t.received)
+	// t.received closes only if everything arrived. Otherwise the
+	// connection is closing, by us here or by the peer, with the reason.
 	err := st.recvAll()
 	var out errOutput
 	var se *quic.StreamError
@@ -320,13 +346,14 @@ func (t *tunnel) pipe(st *striper) {
 		t.outputGone.Store(true)
 		t.conn.CloseWithError(codeClosedOut, "output closed")
 		return
-	case errors.As(err, &se):
+	case errors.As(err, &se): // the peer reset its stripes, and closes next
 		return
-	case err != nil: // a lane's connection died: the stream can't be completed
-		t.opts.Log.Debug("pipe receive", "err", err)
+	case err != nil: // usually a lane's connection died: the stream can't be completed
+		t.recvErr.Store(&err)
 		t.conn.CloseWithError(codeLaneLost, "lane lost")
 		return
 	}
+	close(t.received)
 	t.sendControl(ctlDone, nil)
 }
 
@@ -362,6 +389,10 @@ func (t *tunnel) readControl() {
 		case ctlUDPRefused:
 			if len(payload) == 4 {
 				t.udp.refused(binary.BigEndian.Uint32(payload))
+			}
+		case ctlUDPClosed:
+			if len(payload) == 4 {
+				t.udp.closed(binary.BigEndian.Uint32(payload))
 			}
 		}
 	}

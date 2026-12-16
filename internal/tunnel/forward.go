@@ -37,6 +37,53 @@ func (t Target) String() string {
 type Forward struct {
 	Listen string // 127.0.0.1:port
 	Target Target
+
+	ln net.Listener // TCP, once bound
+	pc *net.UDPConn // UDP, once bound
+}
+
+// Bind opens the local port now rather than when the tunnel starts, so a
+// port that is taken fails before the ticket is used, and the port is
+// ready as soon as the peer is connected.
+func (f *Forward) Bind() error {
+	if f.ln != nil || f.pc != nil {
+		return nil
+	}
+	if f.Target.UDP {
+		pc, err := net.ListenPacket("udp", f.Listen)
+		if err != nil {
+			return err
+		}
+		f.pc = pc.(*net.UDPConn)
+		return nil
+	}
+	ln, err := net.Listen("tcp", f.Listen)
+	if err != nil {
+		return err
+	}
+	f.ln = ln
+	return nil
+}
+
+// Addr returns the bound local address, or nil before Bind.
+func (f *Forward) Addr() net.Addr {
+	switch {
+	case f.ln != nil:
+		return f.ln.Addr()
+	case f.pc != nil:
+		return f.pc.LocalAddr()
+	}
+	return nil
+}
+
+// Close closes the local port, if bound. Run closes it once the tunnel ends.
+func (f *Forward) Close() {
+	if f.ln != nil {
+		f.ln.Close()
+	}
+	if f.pc != nil {
+		f.pc.Close()
+	}
 }
 
 func splitProto(s string) (udp bool, rest string) {
@@ -47,6 +94,9 @@ func splitProto(s string) (udp bool, rest string) {
 	return false, r
 }
 
+// maxTargetLen fits the target's one-byte length in a TCP stream header.
+const maxTargetLen = 255
+
 // normalizeTarget accepts PORT or HOST:PORT; a bare port means localhost.
 func normalizeTarget(s string) (string, error) {
 	if p, err := strconv.ParseUint(s, 10, 16); err == nil && p > 0 {
@@ -55,6 +105,9 @@ func normalizeTarget(s string) (string, error) {
 	host, port, err := net.SplitHostPort(s)
 	if p, perr := strconv.ParseUint(port, 10, 16); err != nil || perr != nil || p == 0 || host == "" {
 		return "", fmt.Errorf("invalid target %q: want PORT or HOST:PORT", s)
+	}
+	if len(s) > maxTargetLen {
+		return "", fmt.Errorf("invalid target %q: longer than %d bytes", s, maxTargetLen)
 	}
 	return s, nil
 }
@@ -80,23 +133,17 @@ func ParseForward(s string) (Forward, error) {
 func (t *tunnel) exposed(target Target) bool { return slices.Contains(t.opts.Expose, target) }
 
 func (t *tunnel) listen(ctx context.Context, f Forward) error {
-	if f.Target.UDP {
-		pc, err := net.ListenPacket("udp", f.Listen)
-		if err != nil {
-			return err
-		}
-		context.AfterFunc(ctx, func() { pc.Close() })
-		go t.udp.serveLocal(pc.(*net.UDPConn), f.Target)
-		return nil
-	}
-	ln, err := net.Listen("tcp", f.Listen)
-	if err != nil {
+	if err := f.Bind(); err != nil {
 		return err
 	}
-	context.AfterFunc(ctx, func() { ln.Close() })
+	context.AfterFunc(ctx, f.Close)
+	if f.Target.UDP {
+		go t.udp.serveLocal(f.pc, f.Target)
+		return nil
+	}
 	go func() {
 		for {
-			c, err := ln.Accept()
+			c, err := f.ln.Accept()
 			if err != nil {
 				return
 			}
@@ -161,7 +208,7 @@ func splice(c *net.TCPConn, s *quic.Stream) error {
 	go func() {
 		_, err := copyBuffered(s, onlyReader{c})
 		if err != nil {
-			s.CancelWrite(codeDialFailed)
+			s.CancelWrite(codeReset)
 		} else {
 			s.Close()
 		}
@@ -171,7 +218,7 @@ func splice(c *net.TCPConn, s *quic.Stream) error {
 	if err != nil {
 		c.SetLinger(0) // reset, so the local client sees the failure
 		c.Close()
-		s.CancelRead(codeDialFailed)
+		s.CancelRead(codeReset)
 	} else {
 		c.CloseWrite()
 	}
@@ -381,6 +428,7 @@ func (u *udpTable) open(id uint32, addr string) {
 	}
 	if err != nil {
 		u.t.opts.Warn("connecting to %s: %v", target, err)
+		u.t.sendControl(ctlUDPClosed, binary.BigEndian.AppendUint32(nil, id))
 		return
 	}
 	u.mu.Lock()
@@ -412,6 +460,16 @@ func (u *udpTable) refused(id uint32) {
 	if f != nil {
 		u.t.opts.Warn("peer refused a UDP flow: target not exposed there (peer needs -x)")
 	}
+}
+
+// closed handles the peer forgetting a flow we opened: the next datagram
+// from our client announces a new one.
+func (u *udpTable) closed(id uint32) {
+	u.mu.Lock()
+	if f := u.flows[id]; f != nil && f.local != nil {
+		delete(u.flows, id)
+	}
+	u.mu.Unlock()
 }
 
 func (u *udpTable) touch(id uint32) {
@@ -467,13 +525,25 @@ func (u *udpTable) receive(ctx context.Context) {
 }
 
 // expire closes flows idle since before cutoff (all of them for zero).
+// Each side expires flows on its own clock, so for the flows the peer
+// opened it says so: otherwise the peer could keep sending on a flow that
+// no longer exists here.
 func (u *udpTable) expire(cutoff time.Time) {
+	var gone []uint32
+	defer func() {
+		for _, id := range gone {
+			u.t.sendControl(ctlUDPClosed, binary.BigEndian.AppendUint32(nil, id))
+		}
+	}()
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for id, f := range u.flows {
 		if cutoff.IsZero() || f.last.Before(cutoff) {
 			if f.remote != nil {
 				f.remote.Close()
+				if !cutoff.IsZero() {
+					gone = append(gone, id)
+				}
 			}
 			delete(u.flows, id)
 		}
