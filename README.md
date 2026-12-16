@@ -71,7 +71,7 @@ portal [flags] TICKET     connect to the peer that printed TICKET
 | `--port N` | local UDP port (default: random) |
 | `--punch-timeout DURATION` | how long hole punching may take (default 20s) |
 | `--no-portmap` | don't ask the router to forward a port (env `PORTAL_NO_PORTMAP=1`) |
-| `--lanes N` | parallel connections, 1–16 (default 8, env `PORTAL_LANES`) |
+| `--lanes N` | parallel connections, 1–16 (default 4, env `PORTAL_LANES`) |
 | `-q, --quiet` | print only the ticket and errors |
 | `-v, --verbose` | log protocol details |
 | `--version` | print the version |

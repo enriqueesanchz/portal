@@ -247,7 +247,7 @@ quic-go only has NewReno, which cuts its window to 70% on every loss and
 grows it by one packet per round trip, so one connection crawls on a long
 path with a little loss. Throughput under loss grows about linearly with the
 number of independent controllers, so the joiner opens up to `--lanes`
-(default 8, max 16) QUIC connections from the same socket to the same
+(default 4, max 16) QUIC connections from the same socket to the same
 punched address. They need no new punching: same 5-tuple, different
 connection IDs.
 
@@ -270,10 +270,10 @@ connection IDs.
 * **Failure**: a lane dying mid-transfer aborts the transfer instead of
   hanging.
 
-Trade-off: on a shared bottleneck, eight Reno lanes take about what two
-CUBIC TCP flows do. 4 lanes are nearly as fast at 0.1% loss, but 8 halve
-the time at 1%, and lanes cost nothing on clean links. `--lanes 1` turns
-them off.
+Trade-off: lanes take more of a shared bottleneck than one connection
+would; eight Reno lanes take about what two CUBIC TCP flows do. On the
+bench's Wi-Fi profile 4 lanes are as fast as 8 and 1 lane is a third
+slower, so the default is 4. `--lanes 1` turns them off.
 
 ## CLI details
 

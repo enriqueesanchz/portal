@@ -62,7 +62,7 @@ Flags:
       --no-portmap                 don't ask the router to forward a port (UPnP,
                                    NAT-PMP, PCP; env PORTAL_NO_PORTMAP=1)
       --lanes N                    parallel connections, 1 to 16; the lower of both
-                                   sides' values is used (default 8, env PORTAL_LANES)
+                                   sides' values is used (default 4, env PORTAL_LANES)
   -q, --quiet                      print only the ticket and errors
   -v, --verbose                    log protocol details
       --version                    print the version
@@ -420,6 +420,6 @@ func run(o *options, topts tunnel.Options, stdin, stdout *os.File, stderr io.Wri
 }
 
 // defaultLanes is how many connections portal uses per session (see
-// connect/lanes.go). Under random loss throughput grows with the count; on
-// clean links it changes nothing.
-const defaultLanes = 8
+// connect/lanes.go). On the bench's lossy profiles 4 are as fast as 8 and
+// 1 is 30-40% slower; fewer lanes take less of a shared link.
+const defaultLanes = 4
