@@ -136,7 +136,7 @@ func dialLanes(ctx context.Context, tr *quic.Transport, addr netip.AddrPort, tls
 			s.Close()
 			mu.Lock()
 			defer mu.Unlock()
-			if ctx.Err() != nil { // the session is closing
+			if ctx.Err() != nil { // too late: the session is closing, or laneTimeout passed
 				conn.CloseWithError(0, "")
 				return
 			}

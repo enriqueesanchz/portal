@@ -104,6 +104,16 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 			return nil, errors.New("refused")
 		}
 		prober.Burn()
+		// Nobody else may connect now, so if this handshake never
+		// completes (the peer gave up, or the path drops large packets),
+		// fail instead of waiting for the ticket to expire. A completed
+		// one has been accepted long before.
+		time.AfterFunc(3*handshakeTimeout, func() {
+			select {
+			case failed <- errors.New("the peer's connection attempt did not complete; the ticket is used up, make a new one"):
+			default:
+			}
+		})
 		sess.pending.Go(func() {
 			bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer bcancel()
@@ -170,7 +180,7 @@ func Host(ctx context.Context, cfg Config) (_ *Session, err error) {
 	mainAddr.Store(&remote)
 	cfg.Progress(Event{Step: StepPunch, Done: true, Addr: remote})
 	cfg.Progress(Event{Step: StepSecure, Addr: remote})
-	actx, acancel := context.WithTimeout(ctx, 10*time.Second)
+	actx, acancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer acancel()
 	if sess.Control, err = conn.AcceptStream(actx); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)

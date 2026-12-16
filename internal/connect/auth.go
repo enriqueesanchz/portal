@@ -44,9 +44,13 @@ func tlsConfig(keylog io.Writer) (*tls.Config, error) {
 	}, nil
 }
 
+// handshakeTimeout bounds the QUIC handshake, and then the exchange of
+// hellos that authenticates it.
+const handshakeTimeout = 10 * time.Second
+
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout:       10 * time.Second,
+		HandshakeIdleTimeout:       handshakeTimeout,
 		MaxIdleTimeout:             30 * time.Second,
 		KeepAlivePeriod:            5 * time.Second, // well under common NAT UDP timeouts
 		InitialStreamReceiveWindow: 1 << 20,
@@ -96,11 +100,11 @@ func authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.Stream, keys 
 	if err != nil {
 		return 0, err
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		ctrl.SetDeadline(dl)
-	} else {
-		ctrl.SetDeadline(time.Now().Add(10 * time.Second))
+	dl := time.Now().Add(handshakeTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
+		dl = d
 	}
+	ctrl.SetDeadline(dl)
 	defer ctrl.SetDeadline(time.Time{})
 
 	if confirm {
