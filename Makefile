@@ -1,5 +1,8 @@
 # Every target runs inside Docker; nothing is installed on the host.
-DEV := UID=$(shell id -u) GID=$(shell id -g) docker compose -f docker/dev.compose.yaml run --rm dev
+# -T: no TTY, so targets also run where stdin is not a terminal (prek hooks,
+# pipes); only make shell needs one.
+RUN := UID=$(shell id -u) GID=$(shell id -g) docker compose -f docker/dev.compose.yaml run --rm
+DEV := $(RUN) -T dev
 
 .PHONY: build test vet lint lint-go lint-sh check bench e2e compare compare-tools report fuzz shell tidy down
 
@@ -39,7 +42,7 @@ fuzz:
 tidy:
 	$(DEV) go mod tidy
 shell:
-	$(DEV) sh
+	$(RUN) dev sh
 e2e:
 	test/e2e/run.sh
 # make report [REPORT_IN="FILE..."]: test/bench/out/report.html from one
